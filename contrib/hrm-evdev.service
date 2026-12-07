@@ -1,0 +1,61 @@
+# Hardened systemd system unit for hrm-evdev.
+# Install to /etc/systemd/system/hrm-evdev.service and adjust --device to match your keyboard
+# under /dev/input/by-id/ or /dev/input/by-path/.
+#
+# Security boundary:
+#   Opens only the physical keyboard evdev read-only and /dev/uinput write-only inside a
+#   networkless DynamicUser sandbox. Opens no listening sockets, accepts no IPC, writes no files.
+
+[Unit]
+Description=Home-row mod Bayesian/Bellman evdev keyboard daemon
+After=systemd-udevd.service
+
+[Service]
+Type=notify
+ExecStart=/usr/local/bin/hrm-evdev --device /dev/input/by-path/platform-i8042-serio-0-event-kbd --name hrm-evdev-laptop
+
+DynamicUser=yes
+Group=input
+SupplementaryGroups=input uinput
+
+CPUSchedulingPolicy=fifo
+CPUSchedulingPriority=10
+TimerSlackNSec=1ns
+LimitMEMLOCK=infinity
+
+# Dead-man hang recovery + hardware panic-chord exit (LCtrl+LAlt+Backspace exits 42 without respawn).
+WatchdogSec=15s
+Restart=on-failure
+RestartSec=1
+RestartPreventExitStatus=42
+
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+DevicePolicy=closed
+DeviceAllow=/dev/uinput rw
+DeviceAllow=char-input r
+IPAddressDeny=any
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+PrivateNetwork=yes
+ProcSubset=pid
+ProtectClock=true
+ProtectControlGroups=yes
+ProtectHome=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectProc=invisible
+# Uncomment StateDirectory=hrm-evdev when passing --stats-file /var/lib/hrm-evdev/stats.json.
+# StateDirectory=hrm-evdev
+ProtectSystem=strict
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service ~@privileged ~@resources mlockall
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

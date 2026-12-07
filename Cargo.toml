@@ -1,0 +1,22 @@
+[package]
+name = "hrm-kernel"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/joe-butler-23/hrm-kernel"
+default-run = "hrm-kernel"
+description = "Evidence-based home-row modifier engine for QMK firmware and Linux evdev/uinput."
+
+[[bin]]
+name = "hrm-evdev"
+path = "src/bin/hrm_evdev.rs"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+# Keep default panic = "unwind" so RAII Drop guards ALWAYS release keys and EVIOCGRAB(0) on unwind!
+
+[dependencies]

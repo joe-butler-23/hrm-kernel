@@ -1,0 +1,9 @@
+/target/
+/build/
+/AGENTS.md
+*.o
+*.elf
+*.uf2
+*.jsonl
+*.params
+*.log
