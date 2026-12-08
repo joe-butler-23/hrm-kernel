@@ -485,7 +485,8 @@ static void observe_resolved_for_repair(hrm_state_t *st, uint8_t pos_id, uint32_
 
         uint32_t raw_elapsed = elapsed_u32(now_ms, h->resolved_ms);
         uint16_t elapsed = (raw_elapsed > 5000u) ? 5000u : (uint16_t)raw_elapsed;
-        if (raw_elapsed > 2200u) {
+        const uint32_t max_window_ms = (h->bspc_count > 0u || h->saw_retype_k1 > 0u) ? 3500u : 2200u;
+        if (raw_elapsed > max_window_ms) {
             if (h->clean_after >= 3u) {
                 h->outcome = HRM_OUTCOME_CONFIRMED;
                 push_repair(st, h->press_id, HRM_OUTCOME_CONFIRMED, elapsed);
@@ -538,19 +539,39 @@ static void observe_resolved_for_repair(hrm_state_t *st, uint8_t pos_id, uint32_
                 continue;
             }
         }
-        if (!consumed_repair && h->decided_hold && !hrm_is_shift_slot(h->hrm_slot) &&
-            !is_mod_event && raw_elapsed >= 80u && raw_elapsed <= 1500u) {
+        if (!consumed_repair && h->decided_hold && !hrm_is_shift_slot(h->hrm_slot) && !is_mod_event) {
             const bool ctrl_held = ((active_mods_before & ((1u << HRM_SLOT_D) | (1u << HRM_SLOT_K))) != 0u) ||
                                    ((ext_mask & ((1u << HRM_ACT_LCTL) | (1u << HRM_ACT_RCTL))) != 0u);
-            const bool gui_held  = (((active_mods_before & ((1u << HRM_SLOT_S) | (1u << HRM_SLOT_L))) != 0u) &&
-                                    ((active_mods_before & (1u << HRM_SLOT_A)) == 0u)) ||
+            const bool gui_held  = ((active_mods_before & ((1u << HRM_SLOT_S) | (1u << HRM_SLOT_L))) != 0u) ||
                                    ((ext_mask & (1u << HRM_ACT_RGUI)) != 0u);
-            if ((ctrl_held && pos_id == HRM_POS_Z) ||
-                (gui_held && h->partner_pos != HRM_POS_OTHER && pos_id == h->partner_pos)) {
-                h->outcome = HRM_OUTCOME_FALSE_HOLD_UNDO;
-                push_repair(st, h->press_id, HRM_OUTCOME_FALSE_HOLD_UNDO, elapsed);
-                consumed_repair = true;
+            const bool plain_key = (active_mods_before == 0u) && (ext_mask == 0u);
+            const bool undo_sig  = (raw_elapsed >= 60u && raw_elapsed <= 2200u) &&
+                                   ((ctrl_held && pos_id == HRM_POS_Z) ||
+                                    (plain_key && pos_id == HRM_POS_ESC) ||
+                                    (gui_held && h->partner_pos != HRM_POS_OTHER && pos_id == h->partner_pos));
+            if (undo_sig) {
+                h->saw_retype_k1 = 1u;
+                h->clean_after = 0u;
                 continue;
+            }
+            if (h->saw_retype_k1 == 1u && plain_key) {
+                if (pos_id == k1) {
+                    h->saw_retype_k1 = 2u;
+                    continue;
+                }
+                h->saw_retype_k1 = 0u;
+            } else if (h->saw_retype_k1 == 2u && plain_key) {
+                if (h->partner_pos == HRM_POS_OTHER || pos_id == h->partner_pos) {
+                    h->outcome = HRM_OUTCOME_FALSE_HOLD_UNDO;
+                    push_repair(st, h->press_id, HRM_OUTCOME_FALSE_HOLD_UNDO, elapsed);
+                    consumed_repair = true;
+                    continue;
+                }
+                if (pos_id != k1) {
+                    h->saw_retype_k1 = 0u;
+                } else {
+                    continue;
+                }
             }
         }
         if (is_char_pos && tracks_cursor) {

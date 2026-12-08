@@ -2187,4 +2187,124 @@ fn laptop_f_plus_i_capital_chords_vs_prose_fi_rolls() {
         );
         assert_clean_idle(&m, &o, name);
     }
+
+    // All 26 opposite-hand capital letters A..Z must hold on a 125ms post-Space nested chord
+    // and stay TAP on an 85ms mid-word prose roll.
+    let alpha_evdev: &[(u16, bool)] = &[
+        (evkey::KEY_A, false),
+        (evkey::KEY_B, false),
+        (evkey::KEY_C, false),
+        (evkey::KEY_D, false),
+        (evkey::KEY_E, false),
+        (evkey::KEY_F, false),
+        (evkey::KEY_G, false),
+        (evkey::KEY_H, true),
+        (evkey::KEY_I, true),
+        (evkey::KEY_J, true),
+        (evkey::KEY_K, true),
+        (evkey::KEY_L, true),
+        (evkey::KEY_M, true),
+        (evkey::KEY_N, true),
+        (evkey::KEY_O, true),
+        (evkey::KEY_P, true),
+        (evkey::KEY_Q, false),
+        (evkey::KEY_R, false),
+        (evkey::KEY_S, false),
+        (evkey::KEY_T, false),
+        (evkey::KEY_U, true),
+        (evkey::KEY_V, false),
+        (evkey::KEY_W, false),
+        (evkey::KEY_X, false),
+        (evkey::KEY_Y, true),
+        (evkey::KEY_Z, false),
+    ];
+    for &(tg_code, is_right) in alpha_evdev {
+        let (s_key, s_wire, lead) = if is_right {
+            (evkey::KEY_F, evkey::KEY_LEFTSHIFT, evkey::KEY_N)
+        } else {
+            (evkey::KEY_J, evkey::KEY_RIGHTSHIFT, evkey::KEY_E)
+        };
+        let (mh, oh) = run_laptop(&[
+            (730, evkey::KEY_SPACE, true),
+            (800, evkey::KEY_SPACE, false),
+            (1000, s_key, true),
+            (1040, tg_code, true),
+            (1110, tg_code, false),
+            (1125, s_key, false),
+        ]);
+        assert!(
+            oh.saw_concurrent_chord(s_wire, tg_code),
+            "Laptop opposite-hand capital key={tg_code} must hold shift: {:?}",
+            oh.events
+        );
+        assert_clean_idle(&mh, &oh, "26-cap hold");
+
+        let (mt, ot) = run_laptop(&[
+            (890, lead, true),
+            (955, lead, false),
+            (1000, s_key, true),
+            (1042, tg_code, true),
+            (1085, s_key, false),
+            (1125, tg_code, false),
+        ]);
+        assert!(
+            !ot.pressed_codes().contains(&s_wire),
+            "Laptop mid-word roll key={tg_code} must not hold shift: {:?}",
+            ot.events
+        );
+        assert_clean_idle(&mt, &ot, "26-cap tap");
+    }
+
+    // Intentional Super+G scratchpad toggle open/close and Ctrl+R -> Ctrl+Z must log 0
+    // FalseHoldUndo, while Super+G toggle-back followed by retyping "lg" must log 1.
+    {
+        let (m, o) = run_laptop(&[
+            (1000, evkey::KEY_L, true),
+            (1140, evkey::KEY_G, true),
+            (1210, evkey::KEY_G, false),
+            (1250, evkey::KEY_L, false),
+            (2100, evkey::KEY_L, true),
+            (2240, evkey::KEY_G, true),
+            (2310, evkey::KEY_G, false),
+            (2350, evkey::KEY_L, false),
+            (2500, evkey::KEY_O, true),
+            (2555, evkey::KEY_O, false),
+            (2620, evkey::KEY_K, true),
+            (2675, evkey::KEY_K, false),
+        ]);
+        assert_eq!(m.stats().total_misfires(), 0);
+        assert_clean_idle(&m, &o, "intentional Super+G toggle");
+
+        let (m2, o2) = run_laptop(&[
+            (1000, evkey::KEY_K, true),
+            (1180, evkey::KEY_R, true),
+            (1240, evkey::KEY_R, false),
+            (1280, evkey::KEY_K, false),
+            (2200, evkey::KEY_LEFTCTRL, true),
+            (2240, evkey::KEY_Z, true),
+            (2290, evkey::KEY_Z, false),
+            (2330, evkey::KEY_LEFTCTRL, false),
+            (2500, evkey::KEY_H, true),
+            (2555, evkey::KEY_H, false),
+        ]);
+        assert_eq!(m2.stats().total_misfires(), 0);
+        assert_clean_idle(&m2, &o2, "intentional Ctrl+R then Ctrl+Z");
+
+        let (m3, o3) = run_laptop(&[
+            (1000, evkey::KEY_L, true),
+            (1140, evkey::KEY_G, true),
+            (1210, evkey::KEY_G, false),
+            (1250, evkey::KEY_L, false),
+            (1700, evkey::KEY_L, true),
+            (1840, evkey::KEY_G, true),
+            (1910, evkey::KEY_G, false),
+            (1950, evkey::KEY_L, false),
+            (2100, evkey::KEY_L, true),
+            (2155, evkey::KEY_L, false),
+            (2210, evkey::KEY_G, true),
+            (2265, evkey::KEY_G, false),
+        ]);
+        assert_eq!(m3.stats().slots[6].false_hold_undo, 1);
+        assert_clean_idle(&m3, &o3, "accidental Super+G toggle + retype lg");
+    }
 }

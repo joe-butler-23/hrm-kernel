@@ -140,9 +140,9 @@ pub fn corne_fitted_profile() -> HrmParams {
     p
 }
 
-/// Default laptop profile (recoverable at runtime via `hrm-evdev --params <file>`).
-pub fn laptop_default_profile() -> HrmParams {
-    let mut p = corne_fitted_profile();
+/// Layer laptop-specific lone-Shift, chiclet Shift-alpha threshold, right-Enter,
+/// and 2-row non-alpha (`POS_OTHER`) priors onto a Corne-topology `HrmParams` profile.
+pub fn apply_laptop_overrides(p: &mut HrmParams) {
     p.theta_star_lone_q8[SLOT_F as usize] = 459;
     p.theta_star_lone_q8[SLOT_J as usize] = 459;
     p.pair_log_lr_q4[SLOT_F as usize][POS_L as usize] = 0;
@@ -165,5 +165,11 @@ pub fn laptop_default_profile() -> HrmParams {
     p.pair_log_lr_q4[SLOT_L as usize][POS_OTHER as usize] = 28;
     p.pair_log_lr_q4[SLOT_SCLN as usize][POS_OTHER as usize] = 24;
     p.param_hash = p.compute_hash();
+}
+
+/// Default laptop profile (recoverable at runtime via `hrm-evdev --params <file>`).
+pub fn laptop_default_profile() -> HrmParams {
+    let mut p = corne_fitted_profile();
+    apply_laptop_overrides(&mut p);
     p
 }

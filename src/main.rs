@@ -9,7 +9,7 @@ use std::process;
 use hrm_kernel::dp_policy::{
     DEFAULT_DP_LATENCY_COST, DP_CLASS_SPECS, GenerativeModel, solve_multiphase_bellman_from_model,
 };
-use hrm_kernel::fitted::{corne_fitted_profile, laptop_default_profile};
+use hrm_kernel::fitted::{apply_laptop_overrides, corne_fitted_profile, laptop_default_profile};
 use hrm_kernel::kernel::HrmParams;
 use hrm_kernel::smoother::personalize_params_from_unlabelled;
 use hrm_kernel::stage0::{
@@ -69,11 +69,17 @@ fn cmd_calibrate(edges_path: &PathBuf, out_header: Option<&PathBuf>, out_params:
         println!("wrote C header to {}", hdr_path.display());
     }
     if let Some(bin_path) = out_params {
-        fs::write(bin_path, fitted.params.to_bytes()).unwrap_or_else(|e| {
+        let mut lp = fitted.params.clone();
+        apply_laptop_overrides(&mut lp);
+        fs::write(bin_path, lp.to_bytes()).unwrap_or_else(|e| {
             eprintln!("failed to write {}: {e}", bin_path.display());
             process::exit(1);
         });
-        println!("wrote binary params to {}", bin_path.display());
+        println!(
+            "wrote binary laptop params (param_hash=0x{:08X}) to {}",
+            lp.param_hash,
+            bin_path.display()
+        );
     }
 }
 

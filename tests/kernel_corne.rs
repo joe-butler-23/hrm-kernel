@@ -539,6 +539,61 @@ fn repair_detector_zero_self_undo_and_exact_5s_mark_expiry() {
     assert_eq!(k2.repairs[0].press_id, k2.decisions[0].press_id);
     assert_eq!(k2.repairs[0].outcome, Outcome::ManualMark);
     assert_eq!(k2.repairs[0].repair_delay_ms, 1950);
+
+    // Intentional Super+G scratchpad toggle open + close 1s later followed by normal prose
+    // must NOT emit FalseHoldUndo, whereas Super+G dismissed with Esc + retyping "lg" MUST.
+    {
+        let mut k3 = HrmKernel::new(corne_fitted_profile(), 1, 1);
+        k3.on_key_event(POS_L, true, 1000);
+        step_ticks(&mut k3, 1000, 1140);
+        k3.on_key_event(POS_G, true, 1140);
+        step_ticks(&mut k3, 1140, 1210);
+        k3.on_key_event(POS_G, false, 1210);
+        k3.on_key_event(POS_L, false, 1250);
+        step_ticks(&mut k3, 1250, 2000);
+        // Toggle closed ~900ms later, then type "ok"
+        k3.on_key_event(POS_L, true, 2000);
+        step_ticks(&mut k3, 2000, 2140);
+        k3.on_key_event(POS_G, true, 2140);
+        step_ticks(&mut k3, 2140, 2210);
+        k3.on_key_event(POS_G, false, 2210);
+        k3.on_key_event(POS_L, false, 2250);
+        k3.on_key_event(POS_O, true, 2400);
+        k3.on_key_event(POS_O, false, 2460);
+        k3.on_key_event(POS_K, true, 2520);
+        k3.on_key_event(POS_K, false, 2575);
+        step_ticks(&mut k3, 2575, 2900);
+        assert!(
+            k3.repairs
+                .iter()
+                .all(|r| r.outcome != Outcome::FalseHoldUndo),
+            "Intentional Super+G toggle open/close must not emit FalseHoldUndo: {:?}",
+            k3.repairs
+        );
+
+        let mut k4 = HrmKernel::new(corne_fitted_profile(), 1, 1);
+        k4.on_key_event(POS_L, true, 1000);
+        step_ticks(&mut k4, 1000, 1140);
+        k4.on_key_event(POS_G, true, 1140);
+        step_ticks(&mut k4, 1140, 1210);
+        k4.on_key_event(POS_G, false, 1210);
+        k4.on_key_event(POS_L, false, 1250);
+        step_ticks(&mut k4, 1250, 1700);
+        k4.on_key_event(POS_ESC, true, 1700);
+        k4.on_key_event(POS_ESC, false, 1750);
+        k4.on_key_event(POS_L, true, 1900);
+        k4.on_key_event(POS_L, false, 1955);
+        k4.on_key_event(POS_G, true, 2010);
+        k4.on_key_event(POS_G, false, 2065);
+        step_ticks(&mut k4, 2065, 2400);
+        assert!(
+            k4.repairs
+                .iter()
+                .any(|r| r.outcome == Outcome::FalseHoldUndo),
+            "Esc-dismissed Super+G followed by retyping 'lg' must emit FalseHoldUndo: {:?}",
+            k4.repairs
+        );
+    }
 }
 
 #[test]
@@ -1399,6 +1454,69 @@ fn corne_f_plus_i_capital_chords_vs_prose_fi_rolls() {
         assert!(
             decs.len() == 1 && (decs[0].1 & DEC_FLAG_HOLD) == 0,
             "Corne {name} must resolve to TAP: {decs:?}"
+        );
+    }
+
+    // All 26 opposite-hand capital letters A..Z must hold on a 125ms post-Space nested chord
+    // and stay TAP on an 85ms mid-word prose roll.
+    for tg in 0..26u8 {
+        let is_right = pos_hand(tg) == Hand::Right;
+        let s_pos = if is_right { POS_F } else { POS_J };
+        let s_slot = if is_right { SLOT_F } else { SLOT_J };
+        let lead = if is_right { POS_N } else { POS_E };
+
+        let mut kh = HrmKernel::new(corne_fitted_profile(), 1, 1);
+        let hold_evs = [
+            (730u32, POS_SPC, true),
+            (800, POS_SPC, false),
+            (1000, s_pos, true),
+            (1040, tg, true),
+            (1110, tg, false),
+            (1125, s_pos, false),
+        ];
+        let mut cur = hold_evs[0].0;
+        for &(ts, pos, pr) in &hold_evs {
+            step_ticks(&mut kh, cur, ts);
+            cur = ts;
+            kh.on_key_event(pos, pr, ts);
+        }
+        step_ticks(&mut kh, cur, cur + 350);
+        let hd = kh
+            .decisions
+            .iter()
+            .find(|d| d.hrm_slot == s_slot)
+            .expect("Shift hold decision");
+        assert_ne!(
+            hd.flags & DEC_FLAG_HOLD,
+            0,
+            "Corne opposite-hand capital pos={tg} must HOLD: {hd:?}"
+        );
+
+        let mut kt = HrmKernel::new(corne_fitted_profile(), 1, 1);
+        let tap_evs = [
+            (890u32, lead, true),
+            (955, lead, false),
+            (1000, s_pos, true),
+            (1042, tg, true),
+            (1085, s_pos, false),
+            (1125, tg, false),
+        ];
+        let mut cur2 = tap_evs[0].0;
+        for &(ts, pos, pr) in &tap_evs {
+            step_ticks(&mut kt, cur2, ts);
+            cur2 = ts;
+            kt.on_key_event(pos, pr, ts);
+        }
+        step_ticks(&mut kt, cur2, cur2 + 350);
+        let td = kt
+            .decisions
+            .iter()
+            .find(|d| d.hrm_slot == s_slot)
+            .expect("Shift tap decision");
+        assert_eq!(
+            td.flags & DEC_FLAG_HOLD,
+            0,
+            "Corne mid-word roll pos={tg} must stay TAP: {td:?}"
         );
     }
 }

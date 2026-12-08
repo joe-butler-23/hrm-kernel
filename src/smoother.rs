@@ -913,7 +913,11 @@ pub fn personalize_params_from_unlabelled(
         }
 
         // Accumulate opposite-hand / neutral overlapping target-partner counts (skip same-hand
-        // co-modifiers like S+F or A+S which are governed by `multimod_hh_bonus`, and skip POS_OTHER!)
+        // co-modifiers like S+F or A+S which are governed by `multimod_hh_bonus`, skip POS_OTHER,
+        // and skip mid-word flow rolls on Shift slots so `flow_lut_q4` isn't double-counted).
+        if is_shift_slot(p.slot) && in_flow {
+            continue;
+        }
         let hi = pos_hand(p.pos_id);
         for nxt in presses[(i + 1)..].iter().take(4) {
             if nxt.boot_epoch != p.boot_epoch || nxt.press_ms >= p.release_ms {
@@ -983,9 +987,13 @@ pub fn personalize_params_from_unlabelled(
             let p_post = (pair_h[s][k] + m_pair * p0_pair) / (n_sk + m_pair);
             let lr_post = (logit(p_post) - logit_slot).clamp(-3.5, 3.0);
             let mut q4 = (lr_post * 16.0).round().clamp(-56.0, 48.0) as i8;
-            // Safety guard: never weaken `POS_SPC` tap protection below -2.0 nats
+            // Safety guards: never weaken `POS_SPC` tap protection below -2.0 nats, and keep
+            // opposite-hand Shift+alpha priors above -0.5 nats so capital vowels stay responsive.
             if k as u8 == POS_SPC {
                 q4 = q4.min(-32);
+            }
+            if is_shift_slot(s as u8) && is_alpha_pos(ku) && kh != sh {
+                q4 = q4.max(-8);
             }
             em.params.pair_log_lr_q4[s][k] = q4;
         }
@@ -1184,5 +1192,67 @@ mod tests {
         };
         let soft_non_reach = smooth_trace_hindsight(&non_reach, &gm0, &p0, Some(&inc_f));
         assert!(soft_non_reach[0].repair_log_lr < 0.0);
+    }
+
+    #[test]
+    fn calibrate_preserves_shift_vowel_floor_and_laptop_overrides() {
+        let gm0 = GenerativeModel::corne_default();
+        let p0 = HrmParams::corne_default();
+        let mut events = Vec::new();
+        let mut pid = 1u32;
+        let mut t = 1000u32;
+        for _ in 0..40 {
+            let mut push = |pos: u8, dn: u32, up: u32| {
+                events.push(PhysicalEvent {
+                    boot_epoch: 1,
+                    press_id: pid,
+                    session_id: 1,
+                    time_ms: dn,
+                    pos_id: pos,
+                    pressed: true,
+                    host_ctx: Some(8),
+                    true_intent_hold: None,
+                    intent_partner: POS_OTHER,
+                });
+                pid += 1;
+                events.push(PhysicalEvent {
+                    boot_epoch: 1,
+                    press_id: 0,
+                    session_id: 1,
+                    time_ms: up,
+                    pos_id: pos,
+                    pressed: false,
+                    host_ctx: Some(8),
+                    true_intent_hold: None,
+                    intent_partner: POS_OTHER,
+                });
+            };
+            // Fast mid-word prose "nfi" and "nfo" rolls
+            push(POS_N, t, t + 65);
+            push(POS_F, t + 100, t + 185);
+            push(POS_I, t + 140, t + 225);
+            push(POS_N, t + 400, t + 465);
+            push(POS_F, t + 500, t + 585);
+            push(POS_O, t + 540, t + 625);
+            t += 1200;
+        }
+        let fitted =
+            personalize_params_from_unlabelled(&TraceDataset { events }, &gm0, &p0, None, 4);
+        assert!(
+            fitted.params.pair_log_lr_q4[SLOT_F as usize][POS_I as usize] >= -8,
+            "Shift+I must stay >= -8 Q4 under mid-word prose rolls: {}",
+            fitted.params.pair_log_lr_q4[SLOT_F as usize][POS_I as usize]
+        );
+        assert!(
+            fitted.params.pair_log_lr_q4[SLOT_F as usize][POS_O as usize] >= -8,
+            "Shift+O must stay >= -8 Q4 under mid-word prose rolls: {}",
+            fitted.params.pair_log_lr_q4[SLOT_F as usize][POS_O as usize]
+        );
+        let mut lp = fitted.params.clone();
+        crate::fitted::apply_laptop_overrides(&mut lp);
+        assert_eq!(lp.pair_log_lr_q4[SLOT_F as usize][POS_OTHER as usize], 40);
+        assert_eq!(lp.pair_log_lr_q4[SLOT_J as usize][POS_OTHER as usize], 40);
+        assert_eq!(lp.theta_star_lone_q8[SLOT_F as usize], 459);
+        assert_eq!(lp.theta_star_lone_q8[SLOT_J as usize], 459);
     }
 }
