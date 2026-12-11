@@ -102,6 +102,152 @@ int main(void) {
 EOF
 ./target/c_driver/stage1_qmk_smoke
 
+mkdir -p target/c_driver/mock_qmk
+cat > target/c_driver/mock_qmk/eeconfig.h <<'EOF'
+#include <stdint.h>
+static uint32_t mock_ee_user = 4u;
+static inline uint32_t eeconfig_read_user(void) { return mock_ee_user; }
+static inline void eeconfig_update_user(uint32_t v) { mock_ee_user = v; }
+EOF
+cat > target/c_driver/mock_qmk/raw_hid.h <<'EOF'
+#include <stdint.h>
+EOF
+cat > target/c_driver/mock_qmk/usb_driver.h <<'EOF'
+#include <stdbool.h>
+#include <stdint.h>
+#define TIME_IMMEDIATE 0u
+typedef struct { uint8_t dummy; } usb_endpoint_in_t;
+static bool mock_try_send_cb(const uint8_t *d, uint8_t n);
+static inline bool usb_endpoint_in_is_inactive(usb_endpoint_in_t *ep) { (void)ep; return true; }
+static inline bool usb_endpoint_in_send(usb_endpoint_in_t *ep, const uint8_t *d, uint8_t n, uint32_t t, bool z) {
+    (void)ep; (void)t; (void)z; return mock_try_send_cb(d, n);
+}
+EOF
+cat > target/c_driver/mock_qmk/usb_endpoints.h <<'EOF'
+#define USB_ENDPOINT_IN_RAW 0u
+#define USB_ENDPOINT_IN_COUNT 1u
+EOF
+
+gcc -std=c99 -Os -Wall -Wextra -Werror -pedantic -Wconversion \
+    -Ifirmware -Itarget/c_driver/mock_qmk -DRAW_ENABLE -DHRM_STAGE1_STATS_HID \
+    -x c - -x none target/c_driver/hrm_kernel.o -o target/c_driver/stage1_qmk_stats_smoke <<'EOF'
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+#define KEY_EVENT 0u
+typedef struct { uint8_t row; uint8_t col; } keypos_t;
+typedef struct { keypos_t key; bool pressed; uint16_t time; uint8_t type; } keyevent_t;
+typedef struct { uint8_t count; bool interrupted; } tap_t;
+typedef struct { keyevent_t event; tap_t tap; } keyrecord_t;
+static uint32_t mock_now_ms = 0u;
+static uint32_t timer_read32(void) { return mock_now_ms; }
+static void clear_weak_mods(void) {}
+static void process_record(keyrecord_t *rec) { (void)rec; }
+static uint8_t tx_pkts[32][32];
+static uint8_t tx_len = 0u;
+static bool mock_try_send_cb(const uint8_t *d, uint8_t n) {
+    if (n != 32u || tx_len >= 32u) return false;
+    memcpy(tx_pkts[tx_len++], d, 32u);
+    return true;
+}
+#include "hrm_corne_calibrated.h"
+#define HRM_QMK_STAGE1_IMPLEMENTATION
+#include "hrm_qmk_stage1_shim.h"
+usb_endpoint_in_t usb_endpoints_in[USB_ENDPOINT_IN_COUNT];
+static void step_to(uint32_t ts) {
+    while (mock_now_ms < ts) {
+        mock_now_ms++;
+        housekeeping_task_user();
+    }
+}
+static void feed_key(uint8_t pos, bool pressed, uint32_t ts) {
+    step_to(ts);
+    hrm_matrix_pos_t mp = hrm_corne_pos_to_matrix(pos);
+    keyrecord_t rec;
+    memset(&rec, 0, sizeof(rec));
+    rec.event.key.row = mp.row;
+    rec.event.key.col = mp.col;
+    rec.event.pressed = pressed;
+    rec.event.time = (uint16_t)ts;
+    rec.event.type = KEY_EVENT;
+    (void)pre_process_record_user(0u, &rec);
+}
+int main(void) {
+    keyboard_post_init_user();
+    /* Clean tap J before host PING: zero packets must drain */
+    feed_key(HRM_POS_J, true, 100u);
+    feed_key(HRM_POS_J, false, 150u);
+    step_to(6500u);
+    if (tx_len != 0u) return 1;
+
+    /* Host sends PING -> immediate PONG drains even before idle, then queued clean tap flushes */
+    uint8_t ping[32];
+    memset(ping, 0, sizeof(ping));
+    ping[0] = HRM_HID_MAGIC;
+    ping[1] = HRM_HID_VERSION;
+    ping[2] = (uint8_t)HRM_MSG_PING;
+    ping[4] = 0x34u;
+    ping[5] = 0x12u;
+    ping[31] = hrm_crc8(ping, 31u);
+    raw_hid_receive(ping, 32u);
+    step_to(6502u);
+    if (tx_len < 1u || tx_pkts[0][2] != (uint8_t)HRM_MSG_PONG) return 2;
+    uint32_t pong_hash = (uint32_t)tx_pkts[0][8] | ((uint32_t)tx_pkts[0][9] << 8u) |
+                         ((uint32_t)tx_pkts[0][10] << 16u) | ((uint32_t)tx_pkts[0][11] << 24u);
+    if (pong_hash != hrm_params.param_hash) return 3;
+    tx_len = 0u;
+
+    /* Active typing: clean tap J + chord F+I hold + FalseTap on D (D tap -> Bspc -> D hold) */
+    feed_key(HRM_POS_J, true, 7000u);
+    feed_key(HRM_POS_J, false, 7050u);
+    feed_key(HRM_POS_F, true, 7400u);
+    feed_key(HRM_POS_I, true, 7438u);
+    feed_key(HRM_POS_I, false, 7502u);
+    feed_key(HRM_POS_F, false, 7510u);
+    feed_key(HRM_POS_D, true, 8000u);
+    feed_key(HRM_POS_D, false, 8045u);
+    feed_key(HRM_POS_BSPC, true, 8200u);
+    feed_key(HRM_POS_BSPC, false, 8245u);
+    feed_key(HRM_POS_D, true, 8400u);
+    feed_key(HRM_POS_I, true, 8550u);
+    feed_key(HRM_POS_I, false, 8620u);
+    feed_key(HRM_POS_D, false, 8720u);
+
+    /* At +4999 ms idle: ZERO stats packets may drain */
+    step_to(8720u + 4999u);
+    if (tx_len != 0u) return 4;
+
+    /* At +5010 ms idle: stats packets drain with zero RAW_EDGE and scrubbed prev_pos */
+    step_to(8720u + 5010u);
+    if (tx_len < 3u) return 5;
+    bool saw_f_hold = false;
+    bool saw_d_ft = false;
+    bool saw_j_delta = false;
+    for (uint8_t i = 0u; i < tx_len; ++i) {
+        if (hrm_crc8(tx_pkts[i], 31u) != tx_pkts[i][31]) return 6;
+        uint8_t mtype = tx_pkts[i][2];
+        if (mtype == (uint8_t)HRM_MSG_RAW_EDGE) return 7;
+        if (mtype == (uint8_t)HRM_MSG_TELEMETRY_DECISION) {
+            if (tx_pkts[i][12] != HRM_POS_OTHER) return 8; /* prev_pos scrubbed */
+            if (tx_pkts[i][10] == HRM_SLOT_F && (tx_pkts[i][13] & HRM_DEC_FLAG_HOLD) != 0u) {
+                saw_f_hold = true;
+            }
+        } else if (mtype == (uint8_t)HRM_MSG_TELEMETRY_REPAIR) {
+            if (tx_pkts[i][3] == (uint8_t)HRM_OUTCOME_FALSE_TAP) {
+                saw_d_ft = true;
+            }
+        } else if (mtype == (uint8_t)HRM_MSG_STATS_SLOT_DELTA) {
+            if (tx_pkts[i][10u + HRM_SLOT_J] == 1u && tx_pkts[i][10u + HRM_SLOT_D] == 0u) {
+                saw_j_delta = true;
+            }
+        }
+    }
+    if (!saw_f_hold || !saw_d_ft || !saw_j_delta) return 9;
+    return 0;
+}
+EOF
+./target/c_driver/stage1_qmk_stats_smoke
+
 gcc -std=c11 -Wall -Wextra -Werror -x c - -c -o target/c_driver/keycodes_check.o <<'EOF'
 #include <linux/input-event-codes.h>
 _Static_assert(KEY_MAX == 767 && KEY_A == 30 && KEY_S == 31 && KEY_D == 32 && KEY_F == 33, "left home");

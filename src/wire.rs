@@ -12,6 +12,7 @@ pub const QMK_RAW_USAGE: u16 = 0x0061;
 pub const MSG_TELEMETRY_DECISION: u8 = 0x01;
 pub const MSG_TELEMETRY_REPAIR: u8 = 0x02;
 pub const MSG_RAW_EDGE: u8 = 0x03;
+pub const MSG_STATS_SLOT_DELTA: u8 = 0x04;
 pub const MSG_HOST_CONTEXT: u8 = 0x10;
 pub const MSG_AB_CONFIG: u8 = 0x11;
 pub const MSG_PING: u8 = 0x20;
@@ -28,6 +29,7 @@ pub const DEC_FLAG_ROLLED_BACK: u8 = 1 << 2;
 pub const DEC_FLAG_FIFO: u8 = 1 << 3;
 pub const DEC_FLAG_NESTED: u8 = 1 << 4;
 pub const DEC_FLAG_MULTIMOD: u8 = 1 << 5;
+pub const DEC_FLAG_NEAR_BOUNDARY: u8 = 1 << 6;
 
 pub const EDGE_FLAG_PRESSED: u8 = 1 << 0;
 pub const EDGE_FLAG_OVERFLOW: u8 = 1 << 1;
@@ -133,6 +135,7 @@ pub struct TelemetryRepair {
     pub boot_epoch: u16,
     pub outcome: Outcome,
     pub repair_delay_ms: u16,
+    pub partner_pos: Option<u8>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,10 +151,19 @@ pub struct RawSwitchEdge {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatsSlotDelta {
+    pub boot_epoch: u16,
+    pub param_hash: u32,
+    pub taps_delta: [u8; 8],
+    pub confirmed_delta: [u8; 8],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HidMessage {
     Decision(TelemetryDecision),
     Repair(TelemetryRepair),
     RawEdge(RawSwitchEdge),
+    StatsSlotDelta(StatsSlotDelta),
     HostContext {
         ctx_byte: u8,
     },
@@ -217,6 +229,7 @@ pub fn encode_packet(msg: &HidMessage) -> [u8; HID_PACKET_SIZE] {
             out[4..6].copy_from_slice(&r.boot_epoch.to_le_bytes());
             out[6..10].copy_from_slice(&r.press_id.to_le_bytes());
             out[10..12].copy_from_slice(&r.repair_delay_ms.to_le_bytes());
+            out[12] = r.partner_pos.map_or(0, |p| p.saturating_add(1));
         }
         HidMessage::RawEdge(e) => {
             out[2] = MSG_RAW_EDGE;
@@ -228,6 +241,14 @@ pub fn encode_packet(msg: &HidMessage) -> [u8; HID_PACKET_SIZE] {
             out[16] = e.pos_id;
             out[17] = e.edge_flags;
             out[18] = e.host_ctx;
+        }
+        HidMessage::StatsSlotDelta(s) => {
+            out[2] = MSG_STATS_SLOT_DELTA;
+            out[3] = 0;
+            out[4..6].copy_from_slice(&s.boot_epoch.to_le_bytes());
+            out[6..10].copy_from_slice(&s.param_hash.to_le_bytes());
+            out[10..18].copy_from_slice(&s.taps_delta);
+            out[18..26].copy_from_slice(&s.confirmed_delta);
         }
         HidMessage::HostContext { ctx_byte } => {
             out[2] = MSG_HOST_CONTEXT;
@@ -299,6 +320,7 @@ pub fn decode_packet(buf: &[u8; HID_PACKET_SIZE]) -> Result<HidMessage, &'static
             press_id: u32_at(6),
             outcome: Outcome::from_u8(buf[3]),
             repair_delay_ms: u16_at(10),
+            partner_pos: buf[12].checked_sub(1),
         })),
         MSG_RAW_EDGE => Ok(HidMessage::RawEdge(RawSwitchEdge {
             arm_id: buf[3],
@@ -310,6 +332,18 @@ pub fn decode_packet(buf: &[u8; HID_PACKET_SIZE]) -> Result<HidMessage, &'static
             edge_flags: buf[17],
             host_ctx: buf[18],
         })),
+        MSG_STATS_SLOT_DELTA => {
+            let mut taps_delta = [0u8; 8];
+            let mut confirmed_delta = [0u8; 8];
+            taps_delta.copy_from_slice(&buf[10..18]);
+            confirmed_delta.copy_from_slice(&buf[18..26]);
+            Ok(HidMessage::StatsSlotDelta(StatsSlotDelta {
+                boot_epoch: u16_at(4),
+                param_hash: u32_at(6),
+                taps_delta,
+                confirmed_delta,
+            }))
+        }
         MSG_HOST_CONTEXT => Ok(HidMessage::HostContext { ctx_byte: buf[3] }),
         MSG_AB_CONFIG => Ok(HidMessage::AbConfig {
             arm_id: buf[3],
@@ -358,6 +392,7 @@ mod tests {
                 boot_epoch: 7,
                 outcome: Outcome::FalseTap,
                 repair_delay_ms: 410,
+                partner_pos: Some(8),
             }),
             HidMessage::RawEdge(RawSwitchEdge {
                 boot_epoch: 7,
@@ -368,6 +403,12 @@ mod tests {
                 edge_flags: EDGE_FLAG_PRESSED,
                 host_ctx: pack_host_ctx(false, true, AppRegime::Browser),
                 arm_id: 1,
+            }),
+            HidMessage::StatsSlotDelta(StatsSlotDelta {
+                boot_epoch: 7,
+                param_hash: 0x932F_3EDA,
+                taps_delta: [12, 3, 4, 255, 0, 7, 1, 0],
+                confirmed_delta: [10, 2, 4, 200, 0, 5, 1, 0],
             }),
             HidMessage::HostContext {
                 ctx_byte: pack_host_ctx(false, true, AppRegime::EmptyWm),

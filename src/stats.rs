@@ -11,14 +11,47 @@
 
 use std::fmt::Write as _;
 
-use crate::corne::{NUM_SLOTS, slot_name};
-use crate::laptop::evkey;
-use crate::wire::{DEC_FLAG_HOLD, Outcome, TelemetryDecision, TelemetryRepair};
+use crate::corne::{
+    NUM_SLOTS, POS_L_ENT, POS_L_MO1, POS_L_MO2, POS_L_MO3, POS_OTHER, POS_R_MO1, POS_R_MO2_HOME,
+    POS_R_MO2_THM, POS_R_MO3, slot_name,
+};
+use crate::fitted::CORNE_FITTED_HASH;
+use crate::laptop::{evkey, pos_to_evdev};
+use crate::wire::{
+    DEC_FLAG_HOLD, DEC_FLAG_NEAR_BOUNDARY, HidMessage, Outcome, TelemetryDecision, TelemetryRepair,
+};
 
 pub const STATS_SCHEMA_VERSION: u32 = 1;
 pub const MAX_PAIR_ANOMALIES: usize = 64;
 pub const MAX_RECENT_MISFIRES: usize = 32;
 pub const NEAR_BOUNDARY_MARGIN_Q8: i32 = 96;
+
+pub const CORNE_KEY_L_ENT: u16 = 0xF01B;
+pub const CORNE_KEY_L_MO1: u16 = 0xF026;
+pub const CORNE_KEY_R_MO1: u16 = 0xF027;
+pub const CORNE_KEY_L_MO2: u16 = 0xF028;
+pub const CORNE_KEY_R_MO2_HOME: u16 = 0xF029;
+pub const CORNE_KEY_R_MO2_THM: u16 = 0xF02A;
+pub const CORNE_KEY_L_MO3: u16 = 0xF02B;
+pub const CORNE_KEY_R_MO3: u16 = 0xF02C;
+
+pub const fn corne_pos_to_partner_code(pos_id: u8) -> u16 {
+    match pos_id {
+        POS_L_ENT => CORNE_KEY_L_ENT,
+        POS_L_MO1 => CORNE_KEY_L_MO1,
+        POS_R_MO1 => CORNE_KEY_R_MO1,
+        POS_L_MO2 => CORNE_KEY_L_MO2,
+        POS_R_MO2_HOME => CORNE_KEY_R_MO2_HOME,
+        POS_R_MO2_THM => CORNE_KEY_R_MO2_THM,
+        POS_L_MO3 => CORNE_KEY_L_MO3,
+        POS_R_MO3 => CORNE_KEY_R_MO3,
+        POS_OTHER.. => 0,
+        _ => match pos_to_evdev(pos_id) {
+            Some(c) => c,
+            None => 0,
+        },
+    }
+}
 
 pub fn evdev_key_name(code: u16) -> String {
     use evkey::*;
@@ -92,6 +125,14 @@ pub fn evdev_key_name(code: u16) -> String {
         KEY_DELETE => Some("KEY_DELETE"),
         KEY_LEFTMETA => Some("KEY_LEFTMETA"),
         KEY_RIGHTMETA => Some("KEY_RIGHTMETA"),
+        CORNE_KEY_L_ENT => Some("CORNE_L_ENT"),
+        CORNE_KEY_L_MO1 => Some("CORNE_L_MO1"),
+        CORNE_KEY_R_MO1 => Some("CORNE_R_MO1"),
+        CORNE_KEY_L_MO2 => Some("CORNE_L_MO2"),
+        CORNE_KEY_R_MO2_HOME => Some("CORNE_R_MO2_HOME"),
+        CORNE_KEY_R_MO2_THM => Some("CORNE_R_MO2_THM"),
+        CORNE_KEY_L_MO3 => Some("CORNE_L_MO3"),
+        CORNE_KEY_R_MO3 => Some("CORNE_R_MO3"),
         _ => None,
     };
     match static_name {
@@ -172,6 +213,14 @@ pub fn parse_evdev_key_name(name: &str) -> u16 {
         "KEY_DELETE" => KEY_DELETE,
         "KEY_LEFTMETA" => KEY_LEFTMETA,
         "KEY_RIGHTMETA" => KEY_RIGHTMETA,
+        "CORNE_L_ENT" => CORNE_KEY_L_ENT,
+        "CORNE_L_MO1" => CORNE_KEY_L_MO1,
+        "CORNE_R_MO1" => CORNE_KEY_R_MO1,
+        "CORNE_L_MO2" => CORNE_KEY_L_MO2,
+        "CORNE_R_MO2_HOME" => CORNE_KEY_R_MO2_HOME,
+        "CORNE_R_MO2_THM" => CORNE_KEY_R_MO2_THM,
+        "CORNE_L_MO3" => CORNE_KEY_L_MO3,
+        "CORNE_R_MO3" => CORNE_KEY_R_MO3,
         other => other
             .strip_prefix("KEY_")
             .and_then(|s| s.parse::<u16>().ok())
@@ -862,6 +911,135 @@ impl MisfireStats {
     }
 }
 
+/// Pure host-side aggregator for idle-flushed Corne Raw HID stats packets (`HRM_STAGE1_STATS_HID`).
+pub struct CorneStatsSession {
+    stats: Option<MisfireStats>,
+    last_boot_epoch: Option<u16>,
+    recent_decisions: [Option<(TelemetryDecision, u16)>; 16],
+    recent_dec_head: usize,
+    dirty: bool,
+}
+
+impl CorneStatsSession {
+    pub fn from_persisted(loaded: Option<MisfireStats>) -> Self {
+        Self {
+            stats: loaded,
+            last_boot_epoch: None,
+            recent_decisions: [None; 16],
+            recent_dec_head: 0,
+            dirty: false,
+        }
+    }
+
+    pub fn stats(&self) -> Option<&MisfireStats> {
+        self.stats.as_ref()
+    }
+
+    pub fn dirty(&self) -> bool {
+        self.dirty
+    }
+
+    pub fn clear_dirty(&mut self) {
+        self.dirty = false;
+    }
+
+    fn observe_epoch(&mut self, boot_epoch: u16, param_hash: u32) {
+        if param_hash == 0 {
+            return;
+        }
+        match &mut self.stats {
+            None => {
+                let mut s = MisfireStats::new(param_hash);
+                s.boot_sessions = 1;
+                self.stats = Some(s);
+                self.last_boot_epoch = Some(boot_epoch);
+                self.dirty = true;
+            }
+            Some(s) if s.param_hash != param_hash => {
+                s.roll_for_new_params(param_hash);
+                self.recent_decisions = [None; 16];
+                self.last_boot_epoch = Some(boot_epoch);
+                self.dirty = true;
+            }
+            Some(s) if self.last_boot_epoch != Some(boot_epoch) => {
+                s.boot_sessions = s.boot_sessions.saturating_add(1);
+                self.recent_decisions = [None; 16];
+                self.last_boot_epoch = Some(boot_epoch);
+                self.dirty = true;
+            }
+            Some(_) => {}
+        }
+    }
+
+    pub fn ingest(&mut self, msg: &HidMessage) {
+        match msg {
+            HidMessage::Pong {
+                boot_epoch,
+                param_hash,
+                ..
+            } => {
+                self.observe_epoch(*boot_epoch, *param_hash);
+            }
+            HidMessage::StatsSlotDelta(d) => {
+                self.observe_epoch(d.boot_epoch, d.param_hash);
+                if let Some(s) = &mut self.stats {
+                    let mut changed = false;
+                    for i in 0..NUM_SLOTS {
+                        if d.taps_delta[i] > 0 {
+                            s.slots[i].taps =
+                                s.slots[i].taps.saturating_add(u64::from(d.taps_delta[i]));
+                            changed = true;
+                        }
+                        if d.confirmed_delta[i] > 0 {
+                            s.slots[i].confirmed = s.slots[i]
+                                .confirmed
+                                .saturating_add(u64::from(d.confirmed_delta[i]));
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        self.dirty = true;
+                    }
+                }
+            }
+            HidMessage::Decision(dec) => {
+                if self.stats.is_none() {
+                    self.observe_epoch(dec.boot_epoch, CORNE_FITTED_HASH);
+                }
+                let partner_code = corne_pos_to_partner_code(dec.partner_pos);
+                let near_boundary = (dec.flags & DEC_FLAG_NEAR_BOUNDARY) != 0;
+                if let Some(s) = &mut self.stats {
+                    s.record_decision(dec, partner_code, near_boundary);
+                }
+                self.recent_decisions[self.recent_dec_head] = Some((*dec, partner_code));
+                self.recent_dec_head = (self.recent_dec_head + 1) % self.recent_decisions.len();
+                self.dirty = true;
+            }
+            HidMessage::Repair(rep) => {
+                let found = self
+                    .recent_decisions
+                    .iter()
+                    .flatten()
+                    .find(|(d, _)| d.boot_epoch == rep.boot_epoch && d.press_id == rep.press_id)
+                    .copied();
+                if let Some((dec, orig_partner)) = found {
+                    let partner_code = rep
+                        .partner_pos
+                        .map_or(orig_partner, corne_pos_to_partner_code);
+                    if let Some(s) = &mut self.stats {
+                        s.record_repair(&dec, partner_code, rep);
+                        self.dirty = true;
+                    }
+                }
+            }
+            HidMessage::RawEdge(_)
+            | HidMessage::HostContext { .. }
+            | HidMessage::AbConfig { .. }
+            | HidMessage::Ping { .. } => {}
+        }
+    }
+}
+
 // --- Minimal zero-dependency, depth-bounded JSON parser ---
 
 #[derive(Debug)]
@@ -1113,4 +1291,158 @@ fn parse_hex_u32(s: &str) -> Result<u32, String> {
         .or_else(|| s.strip_prefix("0X"))
         .unwrap_or(s);
     u32::from_str_radix(hex, 16).map_err(|_| format!("invalid hex u32 '{s}'"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::corne::{NUM_POS, POS_D, POS_F, POS_I, POS_J, SLOT_D, SLOT_F, SLOT_J};
+    use crate::wire::{StatsSlotDelta, TelemetryDecision, TelemetryRepair};
+
+    #[test]
+    fn corne_partner_codes_round_trip_all_46_positions() {
+        for pos in 0..NUM_POS as u8 {
+            let code = corne_pos_to_partner_code(pos);
+            let name = evdev_key_name(code);
+            let parsed = parse_evdev_key_name(&name);
+            assert_eq!(parsed, code, "pos {pos} ({name}) failed round-trip");
+            if pos == POS_OTHER {
+                assert_eq!(code, 0);
+                assert_eq!(name, "NONE");
+            } else {
+                assert_ne!(code, 0, "pos {pos} must map to non-zero partner code");
+            }
+        }
+    }
+
+    #[test]
+    fn corne_stats_session_matches_parity_and_rolls_profiles() {
+        let mut sess = CorneStatsSession::from_persisted(None);
+        assert!(sess.stats().is_none());
+        assert!(!sess.dirty());
+
+        // Handshake Pong initializes profile and increments boot_sessions once per boot_epoch.
+        sess.ingest(&HidMessage::Pong {
+            nonce: 1,
+            abi_version: 2,
+            boot_epoch: 4,
+            param_hash: CORNE_FITTED_HASH,
+            capture_rem_s: 0,
+        });
+        // Same boot_epoch should not double-count.
+        sess.ingest(&HidMessage::Pong {
+            nonce: 2,
+            abi_version: 2,
+            boot_epoch: 4,
+            param_hash: CORNE_FITTED_HASH,
+            capture_rem_s: 0,
+        });
+        assert_eq!(sess.stats().unwrap().boot_sessions, 1);
+
+        // Clean taps + confirmed via StatsSlotDelta produce zero pair_anomalies.
+        let mut taps = [0u8; 8];
+        let mut conf = [0u8; 8];
+        taps[SLOT_J as usize] = 12;
+        conf[SLOT_J as usize] = 10;
+        sess.ingest(&HidMessage::StatsSlotDelta(StatsSlotDelta {
+            boot_epoch: 4,
+            param_hash: CORNE_FITTED_HASH,
+            taps_delta: taps,
+            confirmed_delta: conf,
+        }));
+        assert!(sess.stats().unwrap().pair_anomalies.is_empty());
+        assert_eq!(sess.stats().unwrap().slots[SLOT_J as usize].taps, 12);
+        assert_eq!(sess.stats().unwrap().slots[SLOT_J as usize].confirmed, 10);
+
+        // Hold decision + near-boundary tap decision + promoted FalseTap with early-tap partner.
+        sess.ingest(&HidMessage::Decision(TelemetryDecision {
+            press_id: 100,
+            boot_epoch: 4,
+            arm_id: 1,
+            hrm_slot: SLOT_F,
+            partner_pos: POS_I,
+            prev_pos: POS_OTHER,
+            flags: DEC_FLAG_HOLD,
+            host_ctx: 0,
+            decision_latency_ms: 95,
+            dwell_ms: 140,
+            pre_gap_ms: 420,
+            lag_ms: 30,
+            overlap_ms: 80,
+            rel_skew_ms: 20,
+            ewma_iki_ms: 90,
+            final_log_odds_q8: 400,
+            outcome: Outcome::Pending,
+        }));
+        sess.ingest(&HidMessage::Decision(TelemetryDecision {
+            press_id: 101,
+            boot_epoch: 4,
+            arm_id: 1,
+            hrm_slot: SLOT_D,
+            partner_pos: POS_OTHER,
+            prev_pos: POS_OTHER,
+            flags: 0,
+            host_ctx: 0,
+            decision_latency_ms: 40,
+            dwell_ms: 60,
+            pre_gap_ms: 90,
+            lag_ms: 0,
+            overlap_ms: 0,
+            rel_skew_ms: 0,
+            ewma_iki_ms: 90,
+            final_log_odds_q8: -320,
+            outcome: Outcome::Pending,
+        }));
+        sess.ingest(&HidMessage::Repair(TelemetryRepair {
+            press_id: 101,
+            boot_epoch: 4,
+            outcome: Outcome::FalseTap,
+            repair_delay_ms: 520,
+            partner_pos: Some(POS_F),
+        }));
+
+        let st = sess.stats().unwrap();
+        assert_eq!(st.slots[SLOT_F as usize].holds, 1);
+        assert_eq!(st.slots[SLOT_D as usize].taps, 1);
+        assert_eq!(st.slots[SLOT_D as usize].false_tap, 1);
+        assert_eq!(st.recent_misfires.len(), 1);
+        assert_eq!(st.recent_misfires[0].slot, SLOT_D);
+        assert_eq!(st.recent_misfires[0].partner_code, evkey::KEY_F);
+        assert_eq!(st.recent_misfires[0].outcome, Outcome::FalseTap);
+
+        // JSON round-trip preserves canonical serialized output and all counters identically.
+        let json = st.to_json_pretty();
+        let parsed = MisfireStats::from_json(&json).unwrap();
+        assert_eq!(parsed.to_json_pretty(), json);
+        assert_eq!(parsed.slots, st.slots);
+        assert_eq!(parsed.recent_misfires, st.recent_misfires);
+
+        // New boot_epoch increments sessions; new param_hash archives previous_profile.
+        sess.ingest(&HidMessage::Pong {
+            nonce: 3,
+            abi_version: 2,
+            boot_epoch: 5,
+            param_hash: CORNE_FITTED_HASH,
+            capture_rem_s: 0,
+        });
+        assert_eq!(sess.stats().unwrap().boot_sessions, 2);
+        sess.ingest(&HidMessage::Pong {
+            nonce: 4,
+            abi_version: 2,
+            boot_epoch: 6,
+            param_hash: 0xDEAD_BEEF,
+            capture_rem_s: 0,
+        });
+        let rolled = sess.stats().unwrap();
+        assert_eq!(rolled.param_hash, 0xDEAD_BEEF);
+        assert_eq!(rolled.boot_sessions, 1);
+        let prev = rolled.previous_profile.unwrap();
+        assert_eq!(prev.param_hash, CORNE_FITTED_HASH);
+        assert_eq!(prev.boot_sessions, 2);
+        assert_eq!(prev.total_decisions, 14);
+        assert_eq!(prev.total_holds, 1);
+        assert_eq!(prev.total_misfires, 1);
+        let _ = POS_D;
+        let _ = POS_J;
+    }
 }

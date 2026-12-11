@@ -23,6 +23,7 @@ typedef enum {
     HRM_MSG_TELEMETRY_DECISION = 0x01u,
     HRM_MSG_TELEMETRY_REPAIR   = 0x02u,
     HRM_MSG_RAW_EDGE           = 0x03u, /* Stage-0 lossless physical switch edge */
+    HRM_MSG_STATS_SLOT_DELTA   = 0x04u, /* Idle-flushed aggregate clean-tap & confirmed counters */
     HRM_MSG_HOST_CONTEXT       = 0x10u,
     HRM_MSG_AB_CONFIG          = 0x11u,
     HRM_MSG_PING               = 0x20u,
@@ -73,12 +74,13 @@ static inline hrm_app_regime_t hrm_ctx_regime(uint8_t ctx) {
 }
 
 /* Telemetry decision flags */
-#define HRM_DEC_FLAG_HOLD        (1u << 0)
-#define HRM_DEC_FLAG_SPECULATED  (1u << 1)
-#define HRM_DEC_FLAG_ROLLED_BACK (1u << 2)
-#define HRM_DEC_FLAG_FIFO        (1u << 3)
-#define HRM_DEC_FLAG_NESTED      (1u << 4)
-#define HRM_DEC_FLAG_MULTIMOD    (1u << 5)
+#define HRM_DEC_FLAG_HOLD          (1u << 0)
+#define HRM_DEC_FLAG_SPECULATED    (1u << 1)
+#define HRM_DEC_FLAG_ROLLED_BACK   (1u << 2)
+#define HRM_DEC_FLAG_FIFO          (1u << 3)
+#define HRM_DEC_FLAG_NESTED        (1u << 4)
+#define HRM_DEC_FLAG_MULTIMOD      (1u << 5)
+#define HRM_DEC_FLAG_NEAR_BOUNDARY (1u << 6)
 
 /* Raw edge flags (v2 wire-compatible: bits 2..3 carry optional 1-byte QMK incumbent logging) */
 #define HRM_EDGE_FLAG_PRESSED        (1u << 0)
@@ -124,6 +126,14 @@ typedef struct {
     uint8_t  host_ctx;
     uint8_t  arm_id;
 } hrm_raw_edge_t;
+
+/* Idle-flushed privacy-safe per-slot aggregate clean-tap and confirmed deltas */
+typedef struct {
+    uint16_t boot_epoch;
+    uint32_t param_hash;
+    uint8_t  taps_delta[8];
+    uint8_t  confirmed_delta[8];
+} hrm_stats_slot_delta_t;
 
 /* CRC-8/SMBUS (poly 0x07, init 0x00) over bytes [0..len-1] */
 static inline uint8_t hrm_crc8(const uint8_t *buf, size_t len) {
@@ -179,8 +189,9 @@ static inline void hrm_encode_decision_packet(uint8_t out[HRM_HID_PACKET_SIZE],
     out[31] = hrm_crc8(out, 31u);
 }
 
-static inline void hrm_encode_repair_packet(uint8_t out[HRM_HID_PACKET_SIZE],
-                                            const hrm_telemetry_repair_t *r) {
+static inline void hrm_encode_repair_packet_ex(uint8_t out[HRM_HID_PACKET_SIZE],
+                                               const hrm_telemetry_repair_t *r,
+                                               uint8_t partner_pos_plus1) {
     for (size_t i = 0; i < HRM_HID_PACKET_SIZE; ++i) out[i] = 0u;
     out[0] = HRM_HID_MAGIC;
     out[1] = HRM_HID_VERSION;
@@ -189,6 +200,28 @@ static inline void hrm_encode_repair_packet(uint8_t out[HRM_HID_PACKET_SIZE],
     hrm_write_u16_le(&out[4], r->boot_epoch);
     hrm_write_u32_le(&out[6], r->press_id);
     hrm_write_u16_le(&out[10], r->repair_delay_ms);
+    out[12] = partner_pos_plus1;
+    out[31] = hrm_crc8(out, 31u);
+}
+
+static inline void hrm_encode_repair_packet(uint8_t out[HRM_HID_PACKET_SIZE],
+                                            const hrm_telemetry_repair_t *r) {
+    hrm_encode_repair_packet_ex(out, r, 0u);
+}
+
+static inline void hrm_encode_stats_slot_delta_packet(uint8_t out[HRM_HID_PACKET_SIZE],
+                                                      const hrm_stats_slot_delta_t *s) {
+    for (size_t i = 0; i < HRM_HID_PACKET_SIZE; ++i) out[i] = 0u;
+    out[0] = HRM_HID_MAGIC;
+    out[1] = HRM_HID_VERSION;
+    out[2] = (uint8_t)HRM_MSG_STATS_SLOT_DELTA;
+    out[3] = 0u;
+    hrm_write_u16_le(&out[4], s->boot_epoch);
+    hrm_write_u32_le(&out[6], s->param_hash);
+    for (size_t i = 0; i < 8u; ++i) {
+        out[10u + i] = s->taps_delta[i];
+        out[18u + i] = s->confirmed_delta[i];
+    }
     out[31] = hrm_crc8(out, 31u);
 }
 

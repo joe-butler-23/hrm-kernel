@@ -985,6 +985,7 @@ impl HrmKernel {
                         boot_epoch: c.boot_epoch,
                         outcome: Outcome::from_u8(c.outcome),
                         repair_delay_ms: c.repair_delay_ms,
+                        partner_pos: None,
                     });
                 }
             }

@@ -10,6 +10,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/hidraw.h>
 #include <linux/input.h>
 #include <linux/uinput.h>
 #include <signal.h>
@@ -481,4 +482,114 @@ uint32_t os_sizeof_kernel_uinput_setup(void) {
 
 uint32_t os_sizeof_kernel_epoll_event(void) {
     return (uint32_t)sizeof(struct epoll_event);
+}
+
+/*
+ * Open and verify a Corne QMK Raw HID character device (`/dev/hidrawN`).
+ * Returns:
+ *   >= 0 : verified non-blocking hidraw fd
+ *   -2   : device matched vendor/product but lacks QMK Raw HID (0xFF60 / 0x0061) descriptor
+ *   -1   : open/stat/ioctl error or vendor/product mismatch (`*out_errno` set)
+ */
+int os_hidraw_open_corne_raw(const char *path, uint16_t vendor_id, uint16_t product_id,
+                             int *out_errno) {
+    int fd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) {
+        *out_errno = errno;
+        return -1;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISCHR(st.st_mode)) {
+        *out_errno = (fstat(fd, &st) == 0) ? EINVAL : errno;
+        (void)close(fd);
+        return -1;
+    }
+    struct hidraw_devinfo info;
+    memset(&info, 0, sizeof(info));
+    if (ioctl(fd, HIDIOCGRAWINFO, &info) < 0) {
+        *out_errno = errno;
+        (void)close(fd);
+        return -1;
+    }
+    if ((uint16_t)info.vendor != vendor_id || (uint16_t)info.product != product_id) {
+        *out_errno = ENODEV;
+        (void)close(fd);
+        return -1;
+    }
+    int rdesc_size = 0;
+    if (ioctl(fd, HIDIOCGRDESCSIZE, &rdesc_size) < 0) {
+        *out_errno = errno;
+        (void)close(fd);
+        return -1;
+    }
+    if (rdesc_size < 5 || rdesc_size > HID_MAX_DESCRIPTOR_SIZE) {
+        *out_errno = ENOTSUP;
+        (void)close(fd);
+        return -2;
+    }
+    struct hidraw_report_descriptor rdesc;
+    memset(&rdesc, 0, sizeof(rdesc));
+    rdesc.size = (uint32_t)rdesc_size;
+    if (ioctl(fd, HIDIOCGRDESC, &rdesc) < 0) {
+        *out_errno = errno;
+        (void)close(fd);
+        return -1;
+    }
+    /* QMK Raw HID report descriptor header: Usage Page 0xFF60 (06 60 FF), Usage 0x61 (09 61). */
+    if (rdesc.value[0] != 0x06u || rdesc.value[1] != 0x60u || rdesc.value[2] != 0xFFu ||
+        rdesc.value[3] != 0x09u || rdesc.value[4] != 0x61u) {
+        *out_errno = ENOTSUP;
+        (void)close(fd);
+        return -2;
+    }
+    return fd;
+}
+
+/* Returns: 1 = 32-byte packet read, 0 = empty/ignored, -1 = error (`*out_errno` set) */
+int os_hidraw_read_packet(int fd, uint8_t out_pkt[32], int *out_errno) {
+    uint8_t buf[33];
+    for (;;) {
+        ssize_t r = read(fd, buf, sizeof(buf));
+        if (r < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                return 0;
+            }
+            *out_errno = errno;
+            return -1;
+        }
+        if (r == 32) {
+            memcpy(out_pkt, buf, 32u);
+            return 1;
+        }
+        if (r == 33 && buf[0] == 0u) {
+            memcpy(out_pkt, &buf[1], 32u);
+            return 1;
+        }
+        return 0;
+    }
+}
+
+/* Writes 33 bytes ([0x00 report-ID prefix, 32-byte payload]) to Linux hidraw. */
+int os_hidraw_write_packet(int fd, const uint8_t pkt[32], int *out_errno) {
+    uint8_t buf[33];
+    buf[0] = 0u;
+    memcpy(&buf[1], pkt, 32u);
+    for (;;) {
+        ssize_t r = write(fd, buf, sizeof(buf));
+        if (r == (ssize_t)sizeof(buf)) {
+            return 0;
+        }
+        if (r < 0 && errno == EINTR) {
+            continue;
+        }
+        *out_errno = (r < 0) ? errno : EIO;
+        return -1;
+    }
+}
+
+uint32_t os_sizeof_kernel_hidraw_devinfo(void) {
+    return (uint32_t)sizeof(struct hidraw_devinfo);
 }

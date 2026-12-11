@@ -37,7 +37,7 @@ If you are an agent and have been asked to tailor this code to a user's typing s
 
 - **Inference engine (`firmware/hrm_kernel.{h,c}`, `src/dp_policy.rs`, `src/smoother.rs`):** Strict ISO C99 tap-hold engine using Q8.8 fixed-point log-odds (`256 == 1.0 nat`), a dynamic factor graph (up to 6 pending keys and 8 active parents), and zero dynamic allocation. Linked directly into QMK (`#define HRM_QMK_STAGE1_IMPLEMENTATION` before `#include "hrm_qmk_stage1_shim.h"` after `hrm_corne_calibrated.h`) and Rust (`src/kernel.rs` via `build.rs`). `src/dp_policy.rs` solves 3-phase (`Lone`, `PartnerDown`, `PartnerReleased`) Bellman dynamic programming (DP) stopping margins (`0..300 ms`) into 576 bytes of Q4.4 lookup tables. `src/smoother.rs` fits personalized kinematics and priors from Stage-0 switch-edge traces via expectation-maximization.
 - **Layout and host adapters (`src/corne.rs`, `src/laptop.rs`, `src/fitted.rs`, `src/report.rs`, `firmware/hrm_corne_*.h`, `firmware/hrm_qmk_*_shim.h`):** Encode the 46-key Corne rev4.1 matrix, the UK-ISO Linux `LaptopMapper` (including `A` navigation layer, `F + 9` -> `()` with cursor inside, `/` double-tap -> `\`, and `Shift + Backspace` -> `Delete`), QWERTY hand maps, and calibrated profiles. Modify or replace these modules when adapting to another layout or host, and update `hrm_pos_to_slot_on_layer` and `hrm_compute_layer_mask` in `firmware/hrm_kernel.c` if changing the 8-slot or Layer-4 topology.
-- **Linux daemon (`src/os_linux.c`, `src/bin/hrm_evdev.rs`, `src/stats.rs`):** `src/os_linux.c` wraps `<linux/input.h>`, `<linux/uinput.h>`, `<sys/epoll.h>`, and `<sys/signalfd.h>` in C11 so Rust never hardcodes `ioctl` numbers or kernel struct layouts. `LaptopMapper` evaluates deadlines in `CLOCK_MONOTONIC` event time before each key transition and emits state diffs in safe wire order (releases, modifier presses, key presses).
+- **Linux daemon (`src/os_linux.c`, `src/bin/hrm_evdev.rs`, `src/stats.rs`):** `src/os_linux.c` wraps `<linux/input.h>`, `<linux/uinput.h>`, `<linux/hidraw.h>`, `<sys/epoll.h>`, and `<sys/signalfd.h>` in C11 so Rust never hardcodes `ioctl` numbers or kernel struct layouts. `LaptopMapper` evaluates deadlines in `CLOCK_MONOTONIC` event time before each key transition and emits state diffs in safe wire order (releases, modifier presses, key presses). The same binary also supports `--corne-hidraw /dev/hidrawN --stats-file <file>` to collect opt-in 5-second idle-flushed misfire stats (`#define HRM_STAGE1_STATS_HID`) from a separate QMK keyboard without touching `evdev` or `/dev/uinput`.
 
 ### Invariants
 
@@ -65,8 +65,9 @@ cargo run --bin hrm-kernel -- calibrate drill.jsonl \
 cargo run --bin hrm-kernel -- export-header --profile corne --out firmware/hrm_corne_calibrated.h
 cargo run --bin hrm-kernel -- export-params --profile laptop --out laptop.params
 
-# Inspect aggregate misfire stats from `hrm-evdev --stats-file`
+# Inspect aggregate misfire stats from `hrm-evdev --stats-file` (laptop or Corne)
 cargo run --bin hrm-evdev -- --report-stats /var/lib/hrm-evdev/stats.json
+cargo run --bin hrm-evdev -- --report-stats /var/lib/hrm-corne/stats.json
 
 # Verify Linux input struct sizes and parameter hash without opening input devices
 cargo run --bin hrm-evdev -- --dry-run-check

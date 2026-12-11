@@ -26,6 +26,9 @@
  *     calls `hrm_qmk_post_init()`, `hrm_qmk_pre_process_record(keycode, record)`,
  *     `hrm_qmk_housekeeping_task()`, and `hrm_qmk_suspend_wakeup_init()` directly.
  *   - `#define HRM_STAGE1_RAW_HID` (with `RAW_ENABLE = yes`) to opt in to physical-lease Raw HID.
+ *   - `#define HRM_STAGE1_STATS_HID` (with `RAW_ENABLE = yes`) to opt in to 5-second idle-flushed
+ *     aggregate misfire stats over Raw HID (zero raw switch-edge streaming; mutually exclusive with
+ *     `HRM_STAGE1_RAW_HID`).
  */
 
 #include <stdint.h>
@@ -38,6 +41,10 @@ extern "C" {
 #endif
 
 #define HRM_STAGE1_PKT_RING_SIZE 32u
+
+#if defined(HRM_STAGE1_RAW_HID) && defined(HRM_STAGE1_STATS_HID)
+#error "HRM_STAGE1_RAW_HID and HRM_STAGE1_STATS_HID are mutually exclusive"
+#endif
 
 typedef struct {
     uint8_t row;
@@ -240,6 +247,240 @@ static inline uint8_t hrm_hid_ring_drain(hrm_hid_ring_t *r,
 }
 #endif /* HRM_STAGE1_RAW_HID */
 
+#ifdef HRM_STAGE1_STATS_HID
+/*
+ * Opt-in idle-flushed privacy-safe misfire stats over QMK Raw HID (omitted by default).
+ * Invariants:
+ *   - Never encodes or transmits `HRM_MSG_RAW_EDGE` switch edges.
+ *   - Confident clean taps accumulate only per-slot scalar `pending_clean_taps[slot]` counts.
+ *   - `prev_pos` is scrubbed to `HRM_POS_OTHER` on all outgoing `Decision` packets.
+ *   - Zero stats packets drain until `host_seen != 0u` and keyboard has been idle >= 5000 ms
+ *     (only static `HRM_MSG_PONG` answers `HRM_MSG_PING` immediately).
+ */
+#define HRM_STATS_IDLE_FLUSH_MS    5000u
+#define HRM_STATS_NEAR_BOUNDARY_Q8 96
+#define HRM_STATS_DEC_CACHE_LEN    16u
+
+typedef struct {
+    uint8_t                  pkts[HRM_STAGE1_PKT_RING_SIZE][HRM_HID_PACKET_SIZE];
+    uint8_t                  head;
+    uint8_t                  tail;
+    uint8_t                  count;
+    uint8_t                  host_seen;
+    uint8_t                  have_key_activity;
+    uint8_t                  pong_pending;
+    uint8_t                  pong_pkt[HRM_HID_PACKET_SIZE];
+    uint32_t                 last_key_ms;
+    uint32_t                 pending_clean_taps[HRM_NUM_SLOTS];
+    uint32_t                 pending_confirmed[HRM_NUM_SLOTS];
+    hrm_telemetry_decision_t dec_cache[HRM_STATS_DEC_CACHE_LEN];
+    uint8_t                  dec_sent[HRM_STATS_DEC_CACHE_LEN];
+    uint8_t                  dec_head;
+} hrm_stats_hid_t;
+
+static inline void hrm_stats_hid_init(hrm_stats_hid_t *s) {
+    memset(s, 0, sizeof(*s));
+}
+
+static inline void hrm_stats_hid_note_key(hrm_stats_hid_t *s, uint32_t now_ms) {
+    s->last_key_ms = now_ms;
+    s->have_key_activity = 1u;
+}
+
+static inline bool hrm_stats_hid_push(hrm_stats_hid_t *s,
+                                      const uint8_t pkt[HRM_HID_PACKET_SIZE]) {
+    if (s->count >= HRM_STAGE1_PKT_RING_SIZE) {
+        return false;
+    }
+    memcpy(s->pkts[s->head], pkt, HRM_HID_PACKET_SIZE);
+    s->head = (uint8_t)((s->head + 1u) % HRM_STAGE1_PKT_RING_SIZE);
+    s->count++;
+    return true;
+}
+
+static inline bool hrm_stats_is_near_boundary(const hrm_params_t *p,
+                                              const hrm_telemetry_decision_t *d) {
+    if (p == (const hrm_params_t *)0 || d->hrm_slot >= HRM_NUM_SLOTS) {
+        return false;
+    }
+    int32_t theta_q8 = (d->partner_pos < HRM_POS_OTHER)
+        ? ((int32_t)p->theta_star_pair_q4[d->hrm_slot][d->partner_pos] * 16)
+        : (int32_t)p->theta_star_lone_q8[d->hrm_slot];
+    int32_t diff = (int32_t)d->final_log_odds_q8 - theta_q8;
+    if (diff < 0) diff = -diff;
+    return diff <= HRM_STATS_NEAR_BOUNDARY_Q8;
+}
+
+static inline uint8_t hrm_stats_history_partner_pos(const hrm_state_t *st,
+                                                    uint32_t press_id,
+                                                    uint8_t fallback_pos) {
+    if (press_id == 0u) return fallback_pos;
+    for (uint8_t idx = 0u; idx < st->history_len; ++idx) {
+        uint8_t pos = (uint8_t)((st->history_head + HRM_HISTORY_LEN - 1u - idx) % HRM_HISTORY_LEN);
+        if (st->history[pos].press_id == press_id) {
+            return st->history[pos].partner_pos;
+        }
+    }
+    return fallback_pos;
+}
+
+static inline void hrm_stats_hid_ingest(hrm_stats_hid_t *s, const hrm_state_t *st) {
+    for (uint8_t i = 0u; i < st->decision_len; ++i) {
+        hrm_telemetry_decision_t d = st->decisions[i];
+        if (d.hrm_slot >= HRM_NUM_SLOTS) continue;
+        d.prev_pos = HRM_POS_OTHER;
+        const bool is_hold = (d.flags & HRM_DEC_FLAG_HOLD) != 0u;
+        const bool near_bnd = hrm_stats_is_near_boundary(st->params, &d);
+        if (near_bnd) {
+            d.flags = (uint8_t)(d.flags | HRM_DEC_FLAG_NEAR_BOUNDARY);
+        }
+        const uint8_t idx = s->dec_head;
+        s->dec_cache[idx] = d;
+        s->dec_head = (uint8_t)((s->dec_head + 1u) % HRM_STATS_DEC_CACHE_LEN);
+        if (is_hold || near_bnd) {
+            uint8_t pkt[HRM_HID_PACKET_SIZE];
+            hrm_encode_decision_packet(pkt, &d);
+            if (hrm_stats_hid_push(s, pkt)) {
+                s->dec_sent[idx] = 1u;
+            } else {
+                s->dec_sent[idx] = 0u;
+                if (!is_hold) {
+                    s->pending_clean_taps[d.hrm_slot]++;
+                }
+            }
+        } else {
+            s->dec_sent[idx] = 0u;
+            s->pending_clean_taps[d.hrm_slot]++;
+        }
+    }
+
+    for (uint8_t i = 0u; i < st->repair_len; ++i) {
+        const hrm_telemetry_repair_t *r = &st->repairs[i];
+        if (r->press_id == 0u) continue;
+        uint8_t c_idx = 0xFFu;
+        for (uint8_t j = 0u; j < HRM_STATS_DEC_CACHE_LEN; ++j) {
+            if (s->dec_cache[j].press_id == r->press_id) {
+                c_idx = j;
+                break;
+            }
+        }
+        if (c_idx == 0xFFu) continue;
+        const uint8_t slot = s->dec_cache[c_idx].hrm_slot;
+        if (slot >= HRM_NUM_SLOTS) continue;
+
+        if (r->outcome == (uint8_t)HRM_OUTCOME_CONFIRMED) {
+            s->pending_confirmed[slot]++;
+            continue;
+        }
+        if (r->outcome == (uint8_t)HRM_OUTCOME_FALSE_TAP ||
+            r->outcome == (uint8_t)HRM_OUTCOME_FALSE_HOLD_SHIFT ||
+            r->outcome == (uint8_t)HRM_OUTCOME_FALSE_HOLD_UNDO ||
+            r->outcome == (uint8_t)HRM_OUTCOME_MANUAL_MARK) {
+            const uint8_t partner = hrm_stats_history_partner_pos(
+                st, r->press_id, s->dec_cache[c_idx].partner_pos);
+            s->dec_cache[c_idx].partner_pos = partner;
+            const uint8_t p_plus1 =
+                (partner < HRM_POS_OTHER) ? (uint8_t)(partner + 1u) : 0u;
+            uint8_t pkt[HRM_HID_PACKET_SIZE];
+            if (s->dec_sent[c_idx] == 0u) {
+                if ((uint32_t)s->count + 2u <= HRM_STAGE1_PKT_RING_SIZE) {
+                    const bool is_hold = (s->dec_cache[c_idx].flags & HRM_DEC_FLAG_HOLD) != 0u;
+                    if (!is_hold && s->pending_clean_taps[slot] > 0u) {
+                        s->pending_clean_taps[slot]--;
+                    }
+                    hrm_encode_decision_packet(pkt, &s->dec_cache[c_idx]);
+                    (void)hrm_stats_hid_push(s, pkt);
+                    s->dec_sent[c_idx] = 1u;
+                    hrm_encode_repair_packet_ex(pkt, r, p_plus1);
+                    (void)hrm_stats_hid_push(s, pkt);
+                }
+            } else {
+                hrm_encode_repair_packet_ex(pkt, r, p_plus1);
+                (void)hrm_stats_hid_push(s, pkt);
+            }
+        }
+    }
+}
+
+static inline void hrm_stats_hid_handle_rx(hrm_state_t *st,
+                                           hrm_stats_hid_t *s,
+                                           const uint8_t *data,
+                                           uint8_t length,
+                                           uint32_t now_ms) {
+    if (length < HRM_HID_PACKET_SIZE) return;
+    if (data[0] != HRM_HID_MAGIC || data[1] != HRM_HID_VERSION) return;
+    if (hrm_crc8(data, 31u) != data[31]) return;
+
+    if (data[2] == (uint8_t)HRM_MSG_HOST_CONTEXT) {
+        hrm_set_host_context(st, data[3], now_ms);
+    } else if (data[2] == (uint8_t)HRM_MSG_PING) {
+        uint16_t nonce = (uint16_t)((uint16_t)data[4] | ((uint16_t)data[5] << 8u));
+        s->host_seen = 1u;
+        hrm_encode_pong_packet_ex(s->pong_pkt, nonce, (uint8_t)HRM_HID_VERSION, st->boot_epoch,
+                                  st->params ? st->params->param_hash : 0u, 0u);
+        s->pong_pending = 1u;
+    }
+}
+
+static inline uint8_t hrm_stats_hid_drain(hrm_stats_hid_t *s,
+                                          const hrm_state_t *st,
+                                          hrm_raw_hid_try_send_fn try_send_fn,
+                                          uint32_t now_ms,
+                                          uint8_t max_packets) {
+    if (try_send_fn == (hrm_raw_hid_try_send_fn)0 || max_packets == 0u) return 0u;
+    uint8_t sent = 0u;
+    if (s->pong_pending != 0u && sent < max_packets) {
+        if (!try_send_fn(s->pong_pkt, (uint8_t)HRM_HID_PACKET_SIZE)) {
+            return sent;
+        }
+        s->pong_pending = 0u;
+        sent++;
+    }
+    if (s->host_seen == 0u) return sent;
+    if (s->have_key_activity != 0u) {
+        if ((uint32_t)(now_ms - s->last_key_ms) < HRM_STATS_IDLE_FLUSH_MS) {
+            return sent;
+        }
+        s->have_key_activity = 0u;
+    }
+    while (s->count > 0u && sent < max_packets) {
+        if (!try_send_fn(s->pkts[s->tail], (uint8_t)HRM_HID_PACKET_SIZE)) {
+            return sent;
+        }
+        s->tail = (uint8_t)((s->tail + 1u) % HRM_STAGE1_PKT_RING_SIZE);
+        s->count--;
+        sent++;
+    }
+    while (s->count == 0u && sent < max_packets) {
+        bool any = false;
+        hrm_stats_slot_delta_t delta;
+        delta.boot_epoch = st->boot_epoch;
+        delta.param_hash = st->params ? st->params->param_hash : 0u;
+        for (uint8_t i = 0u; i < HRM_NUM_SLOTS; ++i) {
+            uint32_t t = s->pending_clean_taps[i];
+            uint32_t c = s->pending_confirmed[i];
+            delta.taps_delta[i] = (t > 255u) ? 255u : (uint8_t)t;
+            delta.confirmed_delta[i] = (c > 255u) ? 255u : (uint8_t)c;
+            if (delta.taps_delta[i] > 0u || delta.confirmed_delta[i] > 0u) {
+                any = true;
+            }
+        }
+        if (!any) break;
+        uint8_t pkt[HRM_HID_PACKET_SIZE];
+        hrm_encode_stats_slot_delta_packet(pkt, &delta);
+        if (!try_send_fn(pkt, (uint8_t)HRM_HID_PACKET_SIZE)) {
+            break;
+        }
+        for (uint8_t i = 0u; i < HRM_NUM_SLOTS; ++i) {
+            s->pending_clean_taps[i] -= (uint32_t)delta.taps_delta[i];
+            s->pending_confirmed[i] -= (uint32_t)delta.confirmed_delta[i];
+        }
+        sent++;
+    }
+    return sent;
+}
+#endif /* HRM_STAGE1_STATS_HID */
+
 #ifdef __cplusplus
 }
 #endif
@@ -249,7 +490,7 @@ static inline uint8_t hrm_hid_ring_drain(hrm_hid_ring_t *r,
 #if defined(HRM_QMK_STAGE1_IMPLEMENTATION) && !defined(HRM_QMK_STAGE1_IMPL_INCLUDED)
 #define HRM_QMK_STAGE1_IMPL_INCLUDED
 
-#if defined(HRM_STAGE1_RAW_HID) && defined(RAW_ENABLE)
+#if (defined(HRM_STAGE1_RAW_HID) || defined(HRM_STAGE1_STATS_HID)) && defined(RAW_ENABLE)
 #include "eeconfig.h"
 #include "raw_hid.h"
 #include "usb_driver.h"
@@ -261,8 +502,12 @@ static hrm_state_t  hrm_st;
 static bool         hrm_stage1_ready;
 static uint32_t     hrm_last_tick_ms;
 
-#if defined(HRM_STAGE1_RAW_HID) && defined(RAW_ENABLE)
-static hrm_hid_ring_t hrm_ring;
+#if (defined(HRM_STAGE1_RAW_HID) || defined(HRM_STAGE1_STATS_HID)) && defined(RAW_ENABLE)
+#ifdef HRM_STAGE1_RAW_HID
+static hrm_hid_ring_t  hrm_ring;
+#elif defined(HRM_STAGE1_STATS_HID)
+static hrm_stats_hid_t hrm_stats;
+#endif
 extern usb_endpoint_in_t usb_endpoints_in[USB_ENDPOINT_IN_COUNT];
 
 static bool hrm_qmk_try_send(const uint8_t *d, uint8_t n) {
@@ -291,6 +536,8 @@ static void hrm_stage1_ensure_init(uint16_t epoch) {
     hrm_init(&hrm_st, &hrm_params, epoch, 1u);
 #if defined(HRM_STAGE1_RAW_HID) && defined(RAW_ENABLE)
     hrm_hid_ring_init(&hrm_ring);
+#elif defined(HRM_STAGE1_STATS_HID) && defined(RAW_ENABLE)
+    hrm_stats_hid_init(&hrm_stats);
 #endif
     hrm_last_tick_ms = timer_read32();
     hrm_stage1_ready = true;
@@ -307,6 +554,9 @@ static void hrm_flush_stage1(uint32_t now_ms) {
     }
 #if defined(HRM_STAGE1_RAW_HID) && defined(RAW_ENABLE)
     hrm_hid_ring_enqueue_outputs(&hrm_ring, &hrm_st, now_ms);
+#elif defined(HRM_STAGE1_STATS_HID) && defined(RAW_ENABLE)
+    (void)now_ms;
+    hrm_stats_hid_ingest(&hrm_stats, &hrm_st);
 #else
     (void)now_ms;
 #endif
@@ -360,7 +610,7 @@ static inline void hrm_qmk_post_init(void) {
     }
 #endif
     uint16_t epoch = 1u;
-#if defined(HRM_STAGE1_RAW_HID) && defined(RAW_ENABLE)
+#if (defined(HRM_STAGE1_RAW_HID) || defined(HRM_STAGE1_STATS_HID)) && defined(RAW_ENABLE)
     uint32_t raw_ee = eeconfig_read_user();
     epoch           = (uint16_t)((raw_ee & 0xFFFFu) + 1u);
     if (epoch == 0u) {
@@ -383,6 +633,9 @@ static inline bool hrm_qmk_pre_process_record(uint16_t keycode, keyrecord_t *rec
         return true;
     }
     uint32_t now = timer_read32();
+#if defined(HRM_STAGE1_STATS_HID) && defined(RAW_ENABLE)
+    hrm_stats_hid_note_key(&hrm_stats, now);
+#endif
     hrm_on_key_event(&hrm_st, pos, record->event.pressed, now);
     hrm_flush_stage1(now);
     return false;
@@ -403,6 +656,8 @@ static inline void hrm_qmk_housekeeping_task(void) {
     }
 #if defined(HRM_STAGE1_RAW_HID) && defined(RAW_ENABLE)
     hrm_hid_ring_drain(&hrm_ring, hrm_qmk_try_send, 2u);
+#elif defined(HRM_STAGE1_STATS_HID) && defined(RAW_ENABLE)
+    hrm_stats_hid_drain(&hrm_stats, &hrm_st, hrm_qmk_try_send, now, 2u);
 #endif
 }
 
@@ -434,7 +689,7 @@ void suspend_wakeup_init_user(void) {
     hrm_qmk_suspend_wakeup_init();
 }
 
-#if defined(HRM_STAGE1_RAW_HID) && defined(RAW_ENABLE)
+#if (defined(HRM_STAGE1_RAW_HID) || defined(HRM_STAGE1_STATS_HID)) && defined(RAW_ENABLE)
 void raw_hid_receive(uint8_t *data, uint8_t length) {
 #ifdef SPLIT_KEYBOARD
     if (!is_keyboard_master()) {
@@ -442,7 +697,11 @@ void raw_hid_receive(uint8_t *data, uint8_t length) {
     }
 #endif
     hrm_stage1_ensure_init(1u);
+#ifdef HRM_STAGE1_RAW_HID
     hrm_stage1_handle_rx(&hrm_st, &hrm_ring, data, length, timer_read32());
+#elif defined(HRM_STAGE1_STATS_HID)
+    hrm_stats_hid_handle_rx(&hrm_st, &hrm_stats, data, length, timer_read32());
+#endif
 }
 #endif
 #endif /* HRM_STAGE1_NO_USER_HOOKS */

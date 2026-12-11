@@ -27,11 +27,14 @@ use std::process;
 use hrm_kernel::fitted::laptop_default_profile;
 use hrm_kernel::kernel::HrmParams;
 use hrm_kernel::laptop::{KEY_MAX_COUNT, LaptopMapper, WireOp, WireOut, evkey};
-use hrm_kernel::stats::MisfireStats;
-use hrm_kernel::wire::HID_VERSION;
+use hrm_kernel::stats::{CorneStatsSession, MisfireStats};
+use hrm_kernel::wire::{HID_PACKET_SIZE, HID_VERSION, HidMessage, decode_packet, encode_packet};
 
 const DEFAULT_DEVICE: &str = "/dev/input/by-path/platform-i8042-serio-0-event-kbd";
 const DEFAULT_UINPUT_NAME: &str = "hrm-evdev";
+const CORNE_VENDOR_ID: u16 = 0x4653;
+const CORNE_PRODUCT_ID: u16 = 0x0004;
+const HID_BURST_SETTLE_MS: u64 = 250;
 const MAX_PARAMS_FILE_BYTES: usize = 16 * 1024;
 const MAX_STATS_FILE_BYTES: usize = 64 * 1024;
 const STATS_IDLE_QUIET_MS: u64 = 5_000;
@@ -45,6 +48,7 @@ const SYN_DROPPED: u16 = 3;
 
 const TOK_EVDEV: u64 = 1;
 const TOK_SIGNAL: u64 = 2;
+const TOK_HIDRAW: u64 = 3;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -138,6 +142,16 @@ unsafe extern "C" {
     fn os_sizeof_kernel_input_event() -> u32;
     fn os_sizeof_kernel_uinput_setup() -> u32;
     fn os_sizeof_kernel_epoll_event() -> u32;
+    fn os_sizeof_kernel_hidraw_devinfo() -> u32;
+
+    fn os_hidraw_open_corne_raw(
+        path: *const i8,
+        vendor_id: u16,
+        product_id: u16,
+        out_errno: *mut i32,
+    ) -> i32;
+    fn os_hidraw_read_packet(fd: i32, out_pkt: *mut u8, out_errno: *mut i32) -> i32;
+    fn os_hidraw_write_packet(fd: i32, pkt: *const u8, out_errno: *mut i32) -> i32;
 }
 
 #[inline]
@@ -413,6 +427,7 @@ fn epoll_add(epfd: i32, fd: i32, token: u64) -> Result<(), String> {
 
 struct CliConfig {
     device: PathBuf,
+    corne_hidraw_path: Option<PathBuf>,
     uinput_name: String,
     params_path: Option<PathBuf>,
     stats_path: Option<PathBuf>,
@@ -423,6 +438,7 @@ struct CliConfig {
 fn parse_cli() -> CliConfig {
     let mut cfg = CliConfig {
         device: PathBuf::from(DEFAULT_DEVICE),
+        corne_hidraw_path: None,
         uinput_name: DEFAULT_UINPUT_NAME.to_string(),
         params_path: None,
         stats_path: None,
@@ -435,6 +451,10 @@ fn parse_cli() -> CliConfig {
         match args[i].as_str() {
             "--device" if i + 1 < args.len() => {
                 cfg.device = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            "--corne-hidraw" if i + 1 < args.len() => {
+                cfg.corne_hidraw_path = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
             "--name" if i + 1 < args.len() => {
@@ -459,9 +479,10 @@ fn parse_cli() -> CliConfig {
             }
             "--help" | "-h" => {
                 println!(
-                    "hrm-evdev — Linux evdev -> HrmKernel -> uinput keyboard daemon\n\
+                    "hrm-evdev — Linux evdev -> HrmKernel -> uinput keyboard daemon & Corne stats receiver\n\
                      Options:\n\
                      \x20 --device <path>       Physical keyboard evdev (default: {DEFAULT_DEVICE})\n\
+                     \x20 --corne-hidraw <path> Listen on Corne Raw HID (/dev/hidrawN) for idle-flushed stats only\n\
                      \x20 --name <name>         Virtual uinput device name (default: {DEFAULT_UINPUT_NAME})\n\
                      \x20 --params <file>       Optional binary HRMP parameter file (SIGUSR1 reloads)\n\
                      \x20 --stats-file <file>   Optional privacy-safe aggregate misfire stats JSON (idle-flushed)\n\
@@ -582,6 +603,196 @@ fn flush_uinput(uinput: &UinputDevice, mapper: &mut LaptopMapper, wire_out: &mut
     mapper.clear_telemetry_packets();
 }
 
+fn flush_corne_stats(stats_path: Option<&Path>, session: &mut CorneStatsSession) {
+    if let (Some(path), Some(stats)) = (stats_path, session.stats())
+        && session.dirty()
+    {
+        match write_stats_file_atomic(path, stats) {
+            Ok(()) => session.clear_dirty(),
+            Err(e) => eprintln!("hrm-evdev: Corne stats flush failed: {e}"),
+        }
+    }
+}
+
+fn run_corne_hidraw(hidraw_path: &Path, stats_path: Option<&Path>) -> i32 {
+    let mut sig_err = 0;
+    let sig_raw = unsafe { os_signalfd_open(&mut sig_err) };
+    if sig_raw < 0 {
+        eprintln!("hrm-evdev: signalfd failed (errno={sig_err})");
+        return 1;
+    }
+    let sig_fd = OwnedFd(sig_raw);
+
+    let cpath = match CString::new(hidraw_path.as_os_str().as_bytes()) {
+        Ok(c) => c,
+        Err(_) => {
+            eprintln!("hrm-evdev: hidraw path contains NUL");
+            return 1;
+        }
+    };
+    let mut open_err = 0;
+    let hid_raw = unsafe {
+        os_hidraw_open_corne_raw(
+            cpath.as_ptr(),
+            CORNE_VENDOR_ID,
+            CORNE_PRODUCT_ID,
+            &mut open_err,
+        )
+    };
+    if hid_raw == -2 {
+        eprintln!(
+            "hrm-evdev: {} does not expose QMK Raw HID (0xFF60:0x0061); exiting cleanly",
+            hidraw_path.display()
+        );
+        return 0;
+    }
+    if hid_raw < 0 {
+        eprintln!(
+            "hrm-evdev: failed to open Corne hidraw {} (errno={open_err})",
+            hidraw_path.display()
+        );
+        return 1;
+    }
+    let hid_fd = OwnedFd(hid_raw);
+
+    let mut ep_err = 0;
+    let epfd_raw = unsafe { os_epoll_create(&mut ep_err) };
+    if epfd_raw < 0 {
+        eprintln!("hrm-evdev: epoll_create1 failed (errno={ep_err})");
+        return 1;
+    }
+    let epoll_fd = OwnedFd(epfd_raw);
+
+    if let Err(e) = epoll_add(epoll_fd.0, hid_fd.0, TOK_HIDRAW)
+        .and_then(|_| epoll_add(epoll_fd.0, sig_fd.0, TOK_SIGNAL))
+    {
+        eprintln!("hrm-evdev: {e}");
+        return 1;
+    }
+
+    let loaded = match stats_path {
+        Some(p) => match load_stats_file(p) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("hrm-evdev: starting fresh Corne stats ({e})");
+                None
+            }
+        },
+        None => None,
+    };
+    let mut session = CorneStatsSession::from_persisted(loaded);
+
+    let ping = encode_packet(&HidMessage::Ping { nonce: 0x4852 });
+    let mut wr_err = 0;
+    if unsafe { os_hidraw_write_packet(hid_fd.0, ping.as_ptr(), &mut wr_err) } < 0 {
+        eprintln!(
+            "hrm-evdev: Corne Raw HID ping failed on {} (errno={wr_err})",
+            hidraw_path.display()
+        );
+        return 1;
+    }
+
+    eprintln!(
+        "hrm-evdev corne-stats active: {} -> {}",
+        hidraw_path.display(),
+        stats_path
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "(disabled)".to_string()),
+    );
+
+    let mut last_pkt_ms = monotonic_ms();
+    let mut ep_events = [OsEpollItem::default(); 8];
+    let mut pkt = [0u8; HID_PACKET_SIZE];
+
+    'corne_loop: loop {
+        loop {
+            let mut rd_err = 0;
+            let rc = unsafe { os_hidraw_read_packet(hid_fd.0, pkt.as_mut_ptr(), &mut rd_err) };
+            if rc < 0 {
+                eprintln!(
+                    "hrm-evdev: Corne disconnected on {} (errno={rd_err})",
+                    hidraw_path.display()
+                );
+                break 'corne_loop;
+            }
+            if rc == 0 {
+                break;
+            }
+            if let Ok(msg) = decode_packet(&pkt) {
+                session.ingest(&msg);
+                last_pkt_ms = monotonic_ms();
+            }
+        }
+
+        let now = monotonic_ms();
+        if stats_path.is_some()
+            && session.dirty()
+            && now.saturating_sub(last_pkt_ms) >= HID_BURST_SETTLE_MS
+        {
+            flush_corne_stats(stats_path, &mut session);
+        }
+
+        let timeout_ms: i32 = if stats_path.is_some() && session.dirty() {
+            let rem = HID_BURST_SETTLE_MS.saturating_sub(now.saturating_sub(last_pkt_ms));
+            rem.max(1).min(i32::MAX as u64) as i32
+        } else {
+            -1
+        };
+
+        let mut ep_errno = 0;
+        let n = unsafe {
+            os_epoll_wait_events(
+                epoll_fd.0,
+                ep_events.as_mut_ptr(),
+                ep_events.len() as u32,
+                timeout_ms,
+                &mut ep_errno,
+            )
+        };
+        if n < 0 {
+            eprintln!("hrm-evdev: epoll_wait error (errno={ep_errno})");
+            flush_corne_stats(stats_path, &mut session);
+            return 1;
+        }
+        if n == 0 {
+            continue;
+        }
+
+        let mut saw_signal = false;
+        for ev in &ep_events[..n as usize] {
+            match ev.token {
+                TOK_SIGNAL => saw_signal = true,
+                TOK_HIDRAW if ev.hangup_or_err != 0 && ev.readable == 0 => {
+                    eprintln!(
+                        "hrm-evdev: Corne Raw HID hangup on {}",
+                        hidraw_path.display()
+                    );
+                    break 'corne_loop;
+                }
+                _ => {}
+            }
+        }
+
+        if saw_signal {
+            loop {
+                let mut signo = 0u32;
+                let kind = unsafe { os_signalfd_read(sig_fd.0, &mut signo) };
+                match kind {
+                    1 => flush_corne_stats(stats_path, &mut session),
+                    2 => {
+                        eprintln!("hrm-evdev: corne-stats shutdown signal {signo}");
+                        break 'corne_loop;
+                    }
+                    _ => break,
+                }
+            }
+        }
+    }
+
+    flush_corne_stats(stats_path, &mut session);
+    0
+}
+
 fn main() {
     let cfg = parse_cli();
     if let Some(report_path) = cfg.report_stats_path.as_deref() {
@@ -610,17 +821,26 @@ fn main() {
     };
 
     if cfg.dry_run_check {
-        let (sz_ie, sz_ui, sz_ep) = unsafe {
+        let (sz_ie, sz_ui, sz_ep, sz_hd) = unsafe {
             (
                 os_sizeof_kernel_input_event(),
                 os_sizeof_kernel_uinput_setup(),
                 os_sizeof_kernel_epoll_event(),
+                os_sizeof_kernel_hidraw_devinfo(),
             )
         };
         println!(
-            "hrm-evdev dry-run OK: abi=v{} param_hash=0x{:08X} sizeof(input_event)={} sizeof(uinput_setup)={} sizeof(epoll_event)={}",
-            HID_VERSION, params.param_hash, sz_ie, sz_ui, sz_ep,
+            "hrm-evdev dry-run OK: abi=v{} param_hash=0x{:08X} sizeof(input_event)={} sizeof(uinput_setup)={} sizeof(epoll_event)={} sizeof(hidraw_devinfo)={}",
+            HID_VERSION, params.param_hash, sz_ie, sz_ui, sz_ep, sz_hd,
         );
+        return;
+    }
+
+    if let Some(hidraw_path) = cfg.corne_hidraw_path.as_deref() {
+        let code = run_corne_hidraw(hidraw_path, cfg.stats_path.as_deref());
+        if code != 0 {
+            process::exit(code);
+        }
         return;
     }
 
