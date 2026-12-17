@@ -462,6 +462,25 @@ static void advance_rel_cursor(hrm_history_entry_t *h) {
     }
 }
 
+static bool action_held_in_masks(hrm_hold_action_t act, uint8_t active_mods_before, uint8_t ext_mask) {
+    switch (act) {
+        case HRM_ACT_LAYER4:
+            return (active_mods_before & (1u << HRM_SLOT_A)) != 0u;
+        case HRM_ACT_RGUI:
+            return ((active_mods_before & ((1u << HRM_SLOT_S) | (1u << HRM_SLOT_L))) != 0u) ||
+                   ((ext_mask & (1u << HRM_ACT_RGUI)) != 0u);
+        case HRM_ACT_LCTL:
+        case HRM_ACT_RCTL:
+            return ((active_mods_before & ((1u << HRM_SLOT_D) | (1u << HRM_SLOT_K))) != 0u) ||
+                   ((ext_mask & ((1u << HRM_ACT_LCTL) | (1u << HRM_ACT_RCTL))) != 0u);
+        case HRM_ACT_LALT:
+            return ((active_mods_before & (1u << HRM_SLOT_SCLN)) != 0u) ||
+                   ((ext_mask & (1u << HRM_ACT_LALT)) != 0u);
+        default:
+            return false;
+    }
+}
+
 static void observe_resolved_for_repair(hrm_state_t *st, uint8_t pos_id, uint32_t event_press_id,
                                         bool is_hold, hrm_hold_action_t resolved_act,
                                         uint8_t active_mods_before, uint32_t now_ms) {
@@ -506,6 +525,10 @@ static void observe_resolved_for_repair(hrm_state_t *st, uint8_t pos_id, uint32_
             if (still_down || grazed_rel) {
                 h->target_press_id = event_press_id;
                 h->partner_pos = pos_id;
+                if (is_char_pos && tracks_cursor) {
+                    advance_rel_cursor(h);
+                }
+                continue;
             }
         }
 
@@ -524,6 +547,27 @@ static void observe_resolved_for_repair(hrm_state_t *st, uint8_t pos_id, uint32_
             consumed_repair = true;
             continue;
         }
+        /* Backspace-free shortcut retry (non-Shift): `[slot(tap) + P]` followed with zero
+         * intervening plain keys by `[matching Hold + same partner P]` within 2.2s. */
+        if (!consumed_repair && !h->decided_hold && !hrm_is_shift_slot(h->hrm_slot) &&
+            h->bspc_count == 0u && h->partner_pos != HRM_POS_OTHER) {
+            const hrm_hold_action_t slot_act = hrm_slot_action(h->hrm_slot);
+            if (is_mod_event && h->clean_after == 0u && resolved_act != HRM_ACT_NONE &&
+                actions_equivalent(resolved_act, slot_act)) {
+                h->saw_retype_k1 = 1u;
+                continue;
+            }
+            if (h->saw_retype_k1 == 1u && !is_mod_event) {
+                if (pos_id == h->partner_pos &&
+                    action_held_in_masks(slot_act, active_mods_before, ext_mask)) {
+                    h->outcome = HRM_OUTCOME_FALSE_TAP;
+                    push_repair(st, h->press_id, HRM_OUTCOME_FALSE_TAP, elapsed);
+                    consumed_repair = true;
+                    continue;
+                }
+                h->saw_retype_k1 = 0u;
+            }
+        }
         if (!consumed_repair && h->decided_hold && hrm_is_shift_slot(h->hrm_slot) &&
             h->bspc_count >= 1u && !is_mod_event && nonshift_ext == 0u) {
             if (h->saw_retype_k1) {
@@ -540,10 +584,8 @@ static void observe_resolved_for_repair(hrm_state_t *st, uint8_t pos_id, uint32_
             }
         }
         if (!consumed_repair && h->decided_hold && !hrm_is_shift_slot(h->hrm_slot) && !is_mod_event) {
-            const bool ctrl_held = ((active_mods_before & ((1u << HRM_SLOT_D) | (1u << HRM_SLOT_K))) != 0u) ||
-                                   ((ext_mask & ((1u << HRM_ACT_LCTL) | (1u << HRM_ACT_RCTL))) != 0u);
-            const bool gui_held  = ((active_mods_before & ((1u << HRM_SLOT_S) | (1u << HRM_SLOT_L))) != 0u) ||
-                                   ((ext_mask & (1u << HRM_ACT_RGUI)) != 0u);
+            const bool ctrl_held = action_held_in_masks(HRM_ACT_LCTL, active_mods_before, ext_mask);
+            const bool gui_held  = action_held_in_masks(HRM_ACT_RGUI, active_mods_before, ext_mask);
             const bool plain_key = (active_mods_before == 0u) && (ext_mask == 0u);
             const bool undo_sig  = (raw_elapsed >= 60u && raw_elapsed <= 2200u) &&
                                    ((ctrl_held && pos_id == HRM_POS_Z) ||
@@ -633,7 +675,8 @@ static uint8_t sim_chord_weight_q6(const hrm_params_t *p,
     if (hi == HRM_HAND_NEUTRAL || (!is_other && (hj == HRM_HAND_NEUTRAL || hi == hj || j_pos == HRM_POS_SPC))) {
         return 0u;
     }
-    if (p->pair_log_lr_q4[i_slot][j_pos] <= 0 &&
+    if ((is_other ? (p->pair_log_lr_q4[i_slot][j_pos] <= 0)
+                  : (p->pair_log_lr_q4[i_slot][j_pos] < 0)) &&
         !(hrm_is_shift_slot(i_slot) && !is_other && hrm_is_alpha_pos(j_pos))) {
         return 0u;
     }

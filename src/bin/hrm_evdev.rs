@@ -35,10 +35,12 @@ const DEFAULT_UINPUT_NAME: &str = "hrm-evdev";
 const CORNE_VENDOR_ID: u16 = 0x4653;
 const CORNE_PRODUCT_ID: u16 = 0x0004;
 const HID_BURST_SETTLE_MS: u64 = 250;
+const PING_RETRY_INTERVAL_MS: u64 = 500;
+const PING_MAX_RETRIES: u32 = 16;
 const MAX_PARAMS_FILE_BYTES: usize = 16 * 1024;
 const MAX_STATS_FILE_BYTES: usize = 64 * 1024;
 const STATS_IDLE_QUIET_MS: u64 = 5_000;
-const STATS_MIN_INTERVAL_MS: u64 = 10_000;
+const STATS_MIN_INTERVAL_MS: u64 = 60_000;
 const STATS_FILE_MODE: u32 = 0o640;
 
 const EV_SYN: u16 = 0;
@@ -603,15 +605,24 @@ fn flush_uinput(uinput: &UinputDevice, mapper: &mut LaptopMapper, wire_out: &mut
     mapper.clear_telemetry_packets();
 }
 
-fn flush_corne_stats(stats_path: Option<&Path>, session: &mut CorneStatsSession) {
+fn is_usb_disconnect_errno(errno: i32) -> bool {
+    // ENOENT(2), EIO(5), ENXIO(6), ENODEV(19), ESHUTDOWN(108)
+    matches!(errno, 2 | 5 | 6 | 19 | 108)
+}
+
+fn flush_corne_stats(stats_path: Option<&Path>, session: &mut CorneStatsSession) -> bool {
     if let (Some(path), Some(stats)) = (stats_path, session.stats())
         && session.dirty()
     {
         match write_stats_file_atomic(path, stats) {
-            Ok(()) => session.clear_dirty(),
+            Ok(()) => {
+                session.clear_dirty();
+                return true;
+            }
             Err(e) => eprintln!("hrm-evdev: Corne stats flush failed: {e}"),
         }
     }
+    false
 }
 
 fn run_corne_hidraw(hidraw_path: &Path, stats_path: Option<&Path>) -> i32 {
@@ -647,6 +658,13 @@ fn run_corne_hidraw(hidraw_path: &Path, stats_path: Option<&Path>) -> i32 {
         return 0;
     }
     if hid_raw < 0 {
+        if is_usb_disconnect_errno(open_err) {
+            eprintln!(
+                "hrm-evdev: Corne disconnected during open on {} (errno={open_err}); exiting cleanly",
+                hidraw_path.display()
+            );
+            return 0;
+        }
         eprintln!(
             "hrm-evdev: failed to open Corne hidraw {} (errno={open_err})",
             hidraw_path.display()
@@ -685,6 +703,13 @@ fn run_corne_hidraw(hidraw_path: &Path, stats_path: Option<&Path>) -> i32 {
     let ping = encode_packet(&HidMessage::Ping { nonce: 0x4852 });
     let mut wr_err = 0;
     if unsafe { os_hidraw_write_packet(hid_fd.0, ping.as_ptr(), &mut wr_err) } < 0 {
+        if is_usb_disconnect_errno(wr_err) {
+            eprintln!(
+                "hrm-evdev: Corne disconnected during ping on {} (errno={wr_err}); exiting cleanly",
+                hidraw_path.display()
+            );
+            return 0;
+        }
         eprintln!(
             "hrm-evdev: Corne Raw HID ping failed on {} (errno={wr_err})",
             hidraw_path.display()
@@ -700,7 +725,12 @@ fn run_corne_hidraw(hidraw_path: &Path, stats_path: Option<&Path>) -> i32 {
             .unwrap_or_else(|| "(disabled)".to_string()),
     );
 
-    let mut last_pkt_ms = monotonic_ms();
+    let start_ms = monotonic_ms();
+    let mut last_pkt_ms = start_ms;
+    let mut last_flush_ms = start_ms.saturating_sub(STATS_MIN_INTERVAL_MS);
+    let mut last_ping_ms = start_ms;
+    let mut ping_retries: u32 = 0;
+    let mut handshake_done = false;
     let mut ep_events = [OsEpollItem::default(); 8];
     let mut pkt = [0u8; HID_PACKET_SIZE];
 
@@ -719,24 +749,67 @@ fn run_corne_hidraw(hidraw_path: &Path, stats_path: Option<&Path>) -> i32 {
                 break;
             }
             if let Ok(msg) = decode_packet(&pkt) {
+                if matches!(msg, HidMessage::Pong { .. } | HidMessage::StatsSlotDelta(_)) {
+                    handshake_done = true;
+                }
                 session.ingest(&msg);
                 last_pkt_ms = monotonic_ms();
             }
         }
 
         let now = monotonic_ms();
+        if !handshake_done
+            && ping_retries < PING_MAX_RETRIES
+            && now.saturating_sub(last_ping_ms) >= PING_RETRY_INTERVAL_MS
+        {
+            let mut retry_err = 0;
+            if unsafe { os_hidraw_write_packet(hid_fd.0, ping.as_ptr(), &mut retry_err) } < 0 {
+                if is_usb_disconnect_errno(retry_err) {
+                    eprintln!(
+                        "hrm-evdev: Corne disconnected during ping retry on {} (errno={retry_err})",
+                        hidraw_path.display()
+                    );
+                    break 'corne_loop;
+                }
+                eprintln!(
+                    "hrm-evdev: Corne Raw HID ping retry failed on {} (errno={retry_err})",
+                    hidraw_path.display()
+                );
+                break 'corne_loop;
+            }
+            ping_retries += 1;
+            last_ping_ms = now;
+        }
+
         if stats_path.is_some()
             && session.dirty()
             && now.saturating_sub(last_pkt_ms) >= HID_BURST_SETTLE_MS
+            && now.saturating_sub(last_flush_ms) >= STATS_MIN_INTERVAL_MS
         {
-            flush_corne_stats(stats_path, &mut session);
+            let _ = flush_corne_stats(stats_path, &mut session);
+            last_flush_ms = now;
         }
 
-        let timeout_ms: i32 = if stats_path.is_some() && session.dirty() {
-            let rem = HID_BURST_SETTLE_MS.saturating_sub(now.saturating_sub(last_pkt_ms));
-            rem.max(1).min(i32::MAX as u64) as i32
-        } else {
-            -1
+        let mut next_rel: Option<u64> = None;
+        if !handshake_done && ping_retries < PING_MAX_RETRIES {
+            let rem = PING_RETRY_INTERVAL_MS
+                .saturating_sub(now.saturating_sub(last_ping_ms))
+                .max(1);
+            next_rel = Some(rem);
+        }
+        if stats_path.is_some() && session.dirty() {
+            let flush_at = last_pkt_ms
+                .saturating_add(HID_BURST_SETTLE_MS)
+                .max(last_flush_ms.saturating_add(STATS_MIN_INTERVAL_MS));
+            let rem = flush_at.saturating_sub(now).max(1);
+            next_rel = Some(match next_rel {
+                Some(cur) => cur.min(rem),
+                None => rem,
+            });
+        }
+        let timeout_ms: i32 = match next_rel {
+            Some(ms) => ms.min(i32::MAX as u64) as i32,
+            None => -1,
         };
 
         let mut ep_errno = 0;
@@ -751,7 +824,7 @@ fn run_corne_hidraw(hidraw_path: &Path, stats_path: Option<&Path>) -> i32 {
         };
         if n < 0 {
             eprintln!("hrm-evdev: epoll_wait error (errno={ep_errno})");
-            flush_corne_stats(stats_path, &mut session);
+            let _ = flush_corne_stats(stats_path, &mut session);
             return 1;
         }
         if n == 0 {
@@ -778,7 +851,11 @@ fn run_corne_hidraw(hidraw_path: &Path, stats_path: Option<&Path>) -> i32 {
                 let mut signo = 0u32;
                 let kind = unsafe { os_signalfd_read(sig_fd.0, &mut signo) };
                 match kind {
-                    1 => flush_corne_stats(stats_path, &mut session),
+                    1 => {
+                        if flush_corne_stats(stats_path, &mut session) {
+                            last_flush_ms = monotonic_ms();
+                        }
+                    }
                     2 => {
                         eprintln!("hrm-evdev: corne-stats shutdown signal {signo}");
                         break 'corne_loop;
@@ -789,7 +866,7 @@ fn run_corne_hidraw(hidraw_path: &Path, stats_path: Option<&Path>) -> i32 {
         }
     }
 
-    flush_corne_stats(stats_path, &mut session);
+    let _ = flush_corne_stats(stats_path, &mut session);
     0
 }
 

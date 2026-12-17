@@ -212,6 +212,8 @@ impl HrmParams {
                 let thumb_ent = ku == POS_L_ENT || ku == POS_R_ENT;
                 *cell = if kh != Hand::Neutral && kh == sh && !thumb_ent {
                     -48
+                } else if kh != Hand::Neutral && kh != sh {
+                    0
                 } else {
                     -6
                 };
@@ -219,11 +221,6 @@ impl HrmParams {
             row[POS_SPC as usize] = -36;
         }
 
-        pair_log_lr_q4[SLOT_S as usize][POS_U as usize] = -28;
-        pair_log_lr_q4[SLOT_S as usize][POS_H as usize] = -8;
-        pair_log_lr_q4[SLOT_S as usize][POS_O as usize] = -14;
-        pair_log_lr_q4[SLOT_S as usize][POS_I as usize] = -14;
-        pair_log_lr_q4[SLOT_S as usize][POS_P as usize] = -10;
         pair_log_lr_q4[SLOT_S as usize][POS_J as usize] = 24;
         pair_log_lr_q4[SLOT_S as usize][POS_K as usize] = 20;
         pair_log_lr_q4[SLOT_S as usize][POS_L as usize] = 18;

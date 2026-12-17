@@ -208,6 +208,8 @@ static inline void hrm_init_corne_default_params(hrm_params_t *p) {
             const bool thumb_ent = (k == HRM_POS_L_ENT || k == HRM_POS_R_ENT);
             if (kh != HRM_HAND_NEUTRAL && kh == sh && !thumb_ent) {
                 p->pair_log_lr_q4[s][k] = -48;
+            } else if (kh != HRM_HAND_NEUTRAL && kh != sh) {
+                p->pair_log_lr_q4[s][k] = 0;
             } else {
                 p->pair_log_lr_q4[s][k] = -6;
             }
@@ -215,11 +217,6 @@ static inline void hrm_init_corne_default_params(hrm_params_t *p) {
         p->pair_log_lr_q4[s][HRM_POS_SPC] = -36;
     }
 
-    p->pair_log_lr_q4[HRM_SLOT_S][HRM_POS_U] = -28;
-    p->pair_log_lr_q4[HRM_SLOT_S][HRM_POS_H] = -8;
-    p->pair_log_lr_q4[HRM_SLOT_S][HRM_POS_O] = -14;
-    p->pair_log_lr_q4[HRM_SLOT_S][HRM_POS_I] = -14;
-    p->pair_log_lr_q4[HRM_SLOT_S][HRM_POS_P] = -10;
     p->pair_log_lr_q4[HRM_SLOT_S][HRM_POS_J] = 24;
     p->pair_log_lr_q4[HRM_SLOT_S][HRM_POS_K] = 20;
     p->pair_log_lr_q4[HRM_SLOT_S][HRM_POS_L] = 18;

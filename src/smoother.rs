@@ -914,8 +914,8 @@ pub fn personalize_params_from_unlabelled(
 
         // Accumulate opposite-hand / neutral overlapping target-partner counts (skip same-hand
         // co-modifiers like S+F or A+S which are governed by `multimod_hh_bonus`, skip POS_OTHER,
-        // and skip mid-word flow rolls on Shift slots so `flow_lut_q4` isn't double-counted).
-        if is_shift_slot(p.slot) && in_flow {
+        // and skip mid-word flow rolls on all slots so `flow_lut_q4` isn't double-counted).
+        if in_flow {
             continue;
         }
         let hi = pos_hand(p.pos_id);
@@ -987,13 +987,19 @@ pub fn personalize_params_from_unlabelled(
             let p_post = (pair_h[s][k] + m_pair * p0_pair) / (n_sk + m_pair);
             let lr_post = (logit(p_post) - logit_slot).clamp(-3.5, 3.0);
             let mut q4 = (lr_post * 16.0).round().clamp(-56.0, 48.0) as i8;
-            // Safety guards: never weaken `POS_SPC` tap protection below -2.0 nats, and keep
-            // opposite-hand Shift+alpha priors above -0.5 nats so capital vowels stay responsive.
-            if k as u8 == POS_SPC {
+            // Safety guards: never weaken `POS_SPC` tap protection below -2.0 nats; keep
+            // opposite-hand Shift+alpha priors >= -0.5 nats; and never blacklist opposite-hand
+            // non-Space non-Shift keys below 0 so newly bound shortcuts work from pure kinematics.
+            if ku == POS_SPC {
                 q4 = q4.min(-32);
-            }
-            if is_shift_slot(s as u8) && is_alpha_pos(ku) && kh != sh {
-                q4 = q4.max(-8);
+            } else if kh != Hand::Neutral && kh != sh {
+                if is_shift_slot(s as u8) {
+                    if is_alpha_pos(ku) {
+                        q4 = q4.max(-8);
+                    }
+                } else {
+                    q4 = q4.max(0);
+                }
             }
             em.params.pair_log_lr_q4[s][k] = q4;
         }
@@ -1227,14 +1233,20 @@ mod tests {
                     intent_partner: POS_OTHER,
                 });
             };
-            // Fast mid-word prose "nfi" and "nfo" rolls
+            // Fast mid-word prose "nfi", "nfo", "ile", and "oke" rolls
             push(POS_N, t, t + 65);
             push(POS_F, t + 100, t + 185);
             push(POS_I, t + 140, t + 225);
             push(POS_N, t + 400, t + 465);
             push(POS_F, t + 500, t + 585);
             push(POS_O, t + 540, t + 625);
-            t += 1200;
+            push(POS_I, t + 800, t + 865);
+            push(POS_L, t + 900, t + 985);
+            push(POS_E, t + 940, t + 1025);
+            push(POS_O, t + 1200, t + 1265);
+            push(POS_K, t + 1300, t + 1385);
+            push(POS_E, t + 1340, t + 1425);
+            t += 2000;
         }
         let fitted =
             personalize_params_from_unlabelled(&TraceDataset { events }, &gm0, &p0, None, 4);
@@ -1247,6 +1259,16 @@ mod tests {
             fitted.params.pair_log_lr_q4[SLOT_F as usize][POS_O as usize] >= -8,
             "Shift+O must stay >= -8 Q4 under mid-word prose rolls: {}",
             fitted.params.pair_log_lr_q4[SLOT_F as usize][POS_O as usize]
+        );
+        assert!(
+            fitted.params.pair_log_lr_q4[SLOT_L as usize][POS_E as usize] >= 0,
+            "non-Shift opposite-hand L+E must stay >= 0 Q4 under mid-word prose rolls: {}",
+            fitted.params.pair_log_lr_q4[SLOT_L as usize][POS_E as usize]
+        );
+        assert!(
+            fitted.params.pair_log_lr_q4[SLOT_K as usize][POS_E as usize] >= 0,
+            "non-Shift opposite-hand K+E must stay >= 0 Q4 under mid-word prose rolls: {}",
+            fitted.params.pair_log_lr_q4[SLOT_K as usize][POS_E as usize]
         );
         let mut lp = fitted.params.clone();
         crate::fitted::apply_laptop_overrides(&mut lp);

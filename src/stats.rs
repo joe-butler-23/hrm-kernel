@@ -343,6 +343,7 @@ pub struct MisfireStats {
     pub schema_version: u32,
     pub param_hash: u32,
     pub boot_sessions: u64,
+    pub last_boot_epoch: Option<u16>,
     pub previous_profile: Option<PreviousProfileSummary>,
     pub slots: [SlotStats; NUM_SLOTS],
     pub pair_anomalies: Vec<PairStats>,
@@ -355,6 +356,7 @@ impl MisfireStats {
             schema_version: STATS_SCHEMA_VERSION,
             param_hash,
             boot_sessions: 0,
+            last_boot_epoch: None,
             previous_profile: None,
             slots: [SlotStats::default(); NUM_SLOTS],
             pair_anomalies: Vec::new(),
@@ -585,6 +587,9 @@ impl MisfireStats {
         let _ = writeln!(out, "  \"schema_version\": {},", self.schema_version);
         let _ = writeln!(out, "  \"param_hash\": \"0x{:08X}\",", self.param_hash);
         let _ = writeln!(out, "  \"boot_sessions\": {},", self.boot_sessions);
+        if let Some(ep) = self.last_boot_epoch {
+            let _ = writeln!(out, "  \"last_boot_epoch\": {},", ep);
+        }
         match self.previous_profile {
             Some(prev) => {
                 let _ = writeln!(
@@ -688,6 +693,7 @@ impl MisfireStats {
         }
         let param_hash = parse_hex_u32(obj_str(obj, "param_hash")?)?;
         let boot_sessions = obj_u64(obj, "boot_sessions")?;
+        let last_boot_epoch = obj_u64_opt(obj, "last_boot_epoch").map(|v| v as u16);
 
         let previous_profile = match obj_get(obj, "previous_profile") {
             Some(JsonVal::Null) | None => None,
@@ -787,6 +793,7 @@ impl MisfireStats {
             schema_version,
             param_hash,
             boot_sessions,
+            last_boot_epoch,
             previous_profile,
             slots,
             pair_anomalies,
@@ -914,7 +921,6 @@ impl MisfireStats {
 /// Pure host-side aggregator for idle-flushed Corne Raw HID stats packets (`HRM_STAGE1_STATS_HID`).
 pub struct CorneStatsSession {
     stats: Option<MisfireStats>,
-    last_boot_epoch: Option<u16>,
     recent_decisions: [Option<(TelemetryDecision, u16)>; 16],
     recent_dec_head: usize,
     dirty: bool,
@@ -924,7 +930,6 @@ impl CorneStatsSession {
     pub fn from_persisted(loaded: Option<MisfireStats>) -> Self {
         Self {
             stats: loaded,
-            last_boot_epoch: None,
             recent_decisions: [None; 16],
             recent_dec_head: 0,
             dirty: false,
@@ -951,20 +956,20 @@ impl CorneStatsSession {
             None => {
                 let mut s = MisfireStats::new(param_hash);
                 s.boot_sessions = 1;
+                s.last_boot_epoch = Some(boot_epoch);
                 self.stats = Some(s);
-                self.last_boot_epoch = Some(boot_epoch);
                 self.dirty = true;
             }
             Some(s) if s.param_hash != param_hash => {
                 s.roll_for_new_params(param_hash);
+                s.last_boot_epoch = Some(boot_epoch);
                 self.recent_decisions = [None; 16];
-                self.last_boot_epoch = Some(boot_epoch);
                 self.dirty = true;
             }
-            Some(s) if self.last_boot_epoch != Some(boot_epoch) => {
+            Some(s) if s.last_boot_epoch != Some(boot_epoch) => {
                 s.boot_sessions = s.boot_sessions.saturating_add(1);
+                s.last_boot_epoch = Some(boot_epoch);
                 self.recent_decisions = [None; 16];
-                self.last_boot_epoch = Some(boot_epoch);
                 self.dirty = true;
             }
             Some(_) => {}
@@ -1410,12 +1415,25 @@ mod tests {
         assert_eq!(st.recent_misfires[0].partner_code, evkey::KEY_F);
         assert_eq!(st.recent_misfires[0].outcome, Outcome::FalseTap);
 
-        // JSON round-trip preserves canonical serialized output and all counters identically.
+        // JSON round-trip preserves canonical serialized output, counters, and last_boot_epoch.
         let json = st.to_json_pretty();
         let parsed = MisfireStats::from_json(&json).unwrap();
         assert_eq!(parsed.to_json_pretty(), json);
         assert_eq!(parsed.slots, st.slots);
         assert_eq!(parsed.recent_misfires, st.recent_misfires);
+        assert_eq!(parsed.last_boot_epoch, Some(4));
+
+        // Simulated service restart with same hardware boot_epoch must not inflate boot_sessions.
+        let mut restarted = CorneStatsSession::from_persisted(Some(parsed));
+        restarted.ingest(&HidMessage::Pong {
+            nonce: 9,
+            abi_version: 2,
+            boot_epoch: 4,
+            param_hash: CORNE_FITTED_HASH,
+            capture_rem_s: 0,
+        });
+        assert_eq!(restarted.stats().unwrap().boot_sessions, 1);
+        assert!(!restarted.dirty());
 
         // New boot_epoch increments sessions; new param_hash archives previous_profile.
         sess.ingest(&HidMessage::Pong {

@@ -2307,4 +2307,56 @@ fn laptop_f_plus_i_capital_chords_vs_prose_fi_rolls() {
         assert_eq!(m3.stats().slots[6].false_hold_undo, 1);
         assert_clean_idle(&m3, &o3, "accidental Super+G toggle + retype lg");
     }
+
+    // 4. Laptop post-prose Ctrl+A (matching real 277-286ms / gap=156-166ms holds) and Super+E
+    //    fire Hold cleanly, while prose "ka" and "file" stay Tap.
+    {
+        // Real laptop Ctrl+A timing: prose tap at t=800..844 -> gap=156ms -> K↓1000 A↓1211 A↑1260 K↑1277
+        let (m, o) = run_laptop(&[
+            (800, evkey::KEY_O, true),
+            (844, evkey::KEY_O, false),
+            (1000, evkey::KEY_K, true),
+            (1211, evkey::KEY_A, true),
+            (1260, evkey::KEY_A, false),
+            (1277, evkey::KEY_K, false),
+        ]);
+        assert_eq!(m.stats().slots[5].holds, 1, "post-prose Ctrl+A must HOLD");
+        assert_clean_idle(&m, &o, "laptop post-prose Ctrl+A");
+
+        // Prose "okay" roll stays Tap
+        let (mp, op) = run_laptop(&[
+            (800, evkey::KEY_O, true),
+            (850, evkey::KEY_O, false),
+            (910, evkey::KEY_K, true),
+            (955, evkey::KEY_A, true),
+            (995, evkey::KEY_K, false),
+            (1040, evkey::KEY_A, false),
+        ]);
+        assert_eq!(mp.stats().slots[5].holds, 0, "prose 'oka' must stay TAP");
+        assert_clean_idle(&mp, &op, "laptop prose oka");
+
+        // Laptop Super+E fires Hold, and Backspace-free L(tap)+E -> L(hold)+E records FalseTap
+        let (me, oe) = run_laptop(&[
+            (1000, evkey::KEY_L, true),
+            (1035, evkey::KEY_E, true),
+            (1070, evkey::KEY_L, false),
+            (1100, evkey::KEY_E, false),
+            (1500, evkey::KEY_L, true),
+            (1560, evkey::KEY_E, true),
+            (1630, evkey::KEY_E, false),
+            (1710, evkey::KEY_L, false),
+        ]);
+        assert_eq!(me.stats().slots[6].holds, 1, "retry Super+E must HOLD");
+        assert_eq!(
+            me.stats().slots[6].false_tap,
+            1,
+            "Backspace-free Super+E retry must record FalseTap"
+        );
+        assert_eq!(
+            me.stats().recent_misfires[0].partner_code,
+            evkey::KEY_E,
+            "FalseTap must attribute KEY_E"
+        );
+        assert_clean_idle(&me, &oe, "laptop Super+E backspace-free retry");
+    }
 }

@@ -499,8 +499,13 @@ int os_hidraw_open_corne_raw(const char *path, uint16_t vendor_id, uint16_t prod
         return -1;
     }
     struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISCHR(st.st_mode)) {
-        *out_errno = (fstat(fd, &st) == 0) ? EINVAL : errno;
+    if (fstat(fd, &st) != 0) {
+        *out_errno = errno;
+        (void)close(fd);
+        return -1;
+    }
+    if (!S_ISCHR(st.st_mode)) {
+        *out_errno = EINVAL;
         (void)close(fd);
         return -1;
     }

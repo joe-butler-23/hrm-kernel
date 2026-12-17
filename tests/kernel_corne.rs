@@ -1520,3 +1520,162 @@ fn corne_f_plus_i_capital_chords_vs_prose_fi_rolls() {
         );
     }
 }
+
+#[test]
+fn corne_opposite_hand_nonshift_binds_and_backspace_free_retry_detection() {
+    let p = corne_fitted_profile();
+
+    // 1. Universal invariant: no opposite-hand non-Space non-Shift pair is blacklisted below 0.
+    for slot in [SLOT_A, SLOT_S, SLOT_D, SLOT_K, SLOT_L, SLOT_SCLN] {
+        let sh = pos_hand(slot_to_pos(slot));
+        for pos in 0..NUM_POS as u8 {
+            let ph = pos_hand(pos);
+            if pos != POS_SPC && ph != Hand::Neutral && ph != sh {
+                assert!(
+                    p.pair_log_lr_q4[slot as usize][pos as usize] >= 0,
+                    "slot={slot} opp-hand pos={pos} must not be blacklisted: {}",
+                    p.pair_log_lr_q4[slot as usize][pos as usize]
+                );
+            }
+        }
+    }
+
+    // 2. Deliberate Super+E (L+E) and unbound Ctrl+E (K+E) fire Hold; prose "file"/"let"/"ke" stay Tap.
+    let run_one = |evs: &[(u32, u8, bool)], slot: u8| -> bool {
+        let mut k = HrmKernel::new(corne_fitted_profile(), 1, 1);
+        let mut cur = evs[0].0;
+        for &(ts, pos, pr) in evs {
+            step_ticks(&mut k, cur, ts);
+            cur = ts;
+            k.on_key_event(pos, pr, ts);
+        }
+        step_ticks(&mut k, cur, cur + 350);
+        let d = k
+            .decisions
+            .iter()
+            .find(|d| d.hrm_slot == slot)
+            .expect("decision");
+        (d.flags & DEC_FLAG_HOLD) != 0
+    };
+
+    assert!(
+        run_one(
+            &[
+                (1000, POS_L, true),
+                (1055, POS_E, true),
+                (1120, POS_E, false),
+                (1175, POS_L, false),
+            ],
+            SLOT_L
+        ),
+        "deliberate Super+E (175ms nested) must HOLD"
+    );
+    assert!(
+        run_one(
+            &[
+                (1000, POS_K, true),
+                (1070, POS_E, true),
+                (1140, POS_E, false),
+                (1210, POS_K, false),
+            ],
+            SLOT_K
+        ),
+        "unbound opposite-hand Ctrl+E (210ms nested) must HOLD without per-pair tuning"
+    );
+    assert!(
+        !run_one(
+            &[
+                (890, POS_I, true),
+                (955, POS_I, false),
+                (1000, POS_L, true),
+                (1045, POS_E, true),
+                (1090, POS_L, false),
+                (1135, POS_E, false),
+            ],
+            SLOT_L
+        ),
+        "mid-word prose 'ile' roll must stay TAP"
+    );
+    assert!(
+        !run_one(
+            &[
+                (1000, POS_L, true),
+                (1050, POS_E, true),
+                (1105, POS_E, false),
+                (1130, POS_L, false),
+            ],
+            SLOT_L
+        ),
+        "cold-start slow nested prose 'let' (130ms) must stay TAP"
+    );
+
+    // 3. Backspace-free non-Shift retry detector:
+    //    `L(tap)+E` followed immediately by `L(hold)+E` (no Backspace!) -> Outcome::FalseTap.
+    {
+        let mut k = HrmKernel::new(corne_fitted_profile(), 1, 1);
+        let evs = [
+            // Fast accidental tap L+E
+            (1000u32, POS_L, true),
+            (1035, POS_E, true),
+            (1070, POS_L, false),
+            (1100, POS_E, false),
+            // Immediate Super+E retry without Backspace
+            (1500, POS_L, true),
+            (1560, POS_E, true),
+            (1630, POS_E, false),
+            (1710, POS_L, false),
+        ];
+        let mut cur = evs[0].0;
+        for &(ts, pos, pr) in &evs {
+            step_ticks(&mut k, cur, ts);
+            cur = ts;
+            k.on_key_event(pos, pr, ts);
+        }
+        step_ticks(&mut k, cur, cur + 350);
+        assert!(
+            k.repairs.iter().any(|r| r.outcome == Outcome::FalseTap),
+            "Backspace-free retry L(tap)+E -> L(hold)+E must record FalseTap: {:?}",
+            k.repairs
+        );
+    }
+
+    // 4. Guards against false positives: intervening Space OR different partner key must NOT fire FalseTap.
+    for guard_evs in [
+        vec![
+            (1000u32, POS_L, true),
+            (1035, POS_E, true),
+            (1070, POS_L, false),
+            (1100, POS_E, false),
+            (1200, POS_SPC, true),
+            (1245, POS_SPC, false),
+            (1500, POS_L, true),
+            (1560, POS_E, true),
+            (1630, POS_E, false),
+            (1710, POS_L, false),
+        ],
+        vec![
+            (1000u32, POS_L, true),
+            (1035, POS_E, true),
+            (1070, POS_L, false),
+            (1100, POS_E, false),
+            (1500, POS_L, true),
+            (1560, POS_G, true),
+            (1630, POS_G, false),
+            (1710, POS_L, false),
+        ],
+    ] {
+        let mut k = HrmKernel::new(corne_fitted_profile(), 1, 1);
+        let mut cur = guard_evs[0].0;
+        for &(ts, pos, pr) in &guard_evs {
+            step_ticks(&mut k, cur, ts);
+            cur = ts;
+            k.on_key_event(pos, pr, ts);
+        }
+        step_ticks(&mut k, cur, cur + 350);
+        assert!(
+            k.repairs.iter().all(|r| r.outcome != Outcome::FalseTap),
+            "intervening key or different partner must NOT false-fire FalseTap: {:?}",
+            k.repairs
+        );
+    }
+}

@@ -127,6 +127,17 @@ cat > target/c_driver/mock_qmk/usb_endpoints.h <<'EOF'
 #define USB_ENDPOINT_IN_RAW 0u
 #define USB_ENDPOINT_IN_COUNT 1u
 EOF
+cat > target/c_driver/mock_qmk/usb_device_state.h <<'EOF'
+typedef enum {
+    USB_DEVICE_STATE_NO_INIT = 0,
+    USB_DEVICE_STATE_INIT = 1,
+    USB_DEVICE_STATE_CONFIGURED = 2,
+    USB_DEVICE_STATE_SUSPEND = 3
+} usb_configure_state_t;
+struct usb_device_state {
+    usb_configure_state_t configure_state;
+};
+EOF
 
 gcc -std=c99 -Os -Wall -Wextra -Werror -pedantic -Wconversion \
     -Ifirmware -Itarget/c_driver/mock_qmk -DRAW_ENABLE -DHRM_STAGE1_STATS_HID \
@@ -243,6 +254,15 @@ int main(void) {
         }
     }
     if (!saw_f_hold || !saw_d_ft || !saw_j_delta) return 9;
+
+    /* USB bus reset (USB_DEVICE_STATE_INIT) pauses flush until host re-PINGs */
+    tx_len = 0u;
+    struct usb_device_state rst = { USB_DEVICE_STATE_INIT };
+    notify_usb_device_state_change_user(rst);
+    feed_key(HRM_POS_J, true, 14000u);
+    feed_key(HRM_POS_J, false, 14050u);
+    step_to(19500u);
+    if (tx_len != 0u) return 10;
     return 0;
 }
 EOF

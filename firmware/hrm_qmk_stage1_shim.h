@@ -259,7 +259,7 @@ static inline uint8_t hrm_hid_ring_drain(hrm_hid_ring_t *r,
  */
 #define HRM_STATS_IDLE_FLUSH_MS    5000u
 #define HRM_STATS_NEAR_BOUNDARY_Q8 96
-#define HRM_STATS_DEC_CACHE_LEN    16u
+#define HRM_STATS_DEC_CACHE_LEN    HRM_HISTORY_LEN
 
 typedef struct {
     uint8_t                  pkts[HRM_STAGE1_PKT_RING_SIZE][HRM_HID_PACKET_SIZE];
@@ -437,6 +437,9 @@ static inline uint8_t hrm_stats_hid_drain(hrm_stats_hid_t *s,
         sent++;
     }
     if (s->host_seen == 0u) return sent;
+    if (hrm_has_pending(st) || st->active_holds_mask != 0u || st->active_mo_mask != 0u) {
+        return sent;
+    }
     if (s->have_key_activity != 0u) {
         if ((uint32_t)(now_ms - s->last_key_ms) < HRM_STATS_IDLE_FLUSH_MS) {
             return sent;
@@ -495,6 +498,9 @@ static inline uint8_t hrm_stats_hid_drain(hrm_stats_hid_t *s,
 #include "raw_hid.h"
 #include "usb_driver.h"
 #include "usb_endpoints.h"
+#ifdef HRM_STAGE1_STATS_HID
+#include "usb_device_state.h"
+#endif
 #endif
 
 static hrm_params_t hrm_params;
@@ -672,6 +678,21 @@ static inline void hrm_qmk_suspend_wakeup_init(void) {
     }
 }
 
+#if defined(HRM_STAGE1_STATS_HID) && defined(RAW_ENABLE)
+static inline void hrm_qmk_usb_device_state_change(struct usb_device_state usb_device_state) {
+#ifdef SPLIT_KEYBOARD
+    if (!is_keyboard_master()) {
+        return;
+    }
+#endif
+    if (hrm_stage1_ready && usb_device_state.configure_state == USB_DEVICE_STATE_INIT) {
+        /* USB bus reset (e.g. powered-dock replug): pause flushing until host re-PINGs. */
+        hrm_stats.host_seen = 0u;
+        hrm_stats.pong_pending = 0u;
+    }
+}
+#endif
+
 #ifndef HRM_STAGE1_NO_USER_HOOKS
 void keyboard_post_init_user(void) {
     hrm_qmk_post_init();
@@ -689,6 +710,12 @@ void suspend_wakeup_init_user(void) {
     hrm_qmk_suspend_wakeup_init();
 }
 
+#if defined(HRM_STAGE1_STATS_HID) && defined(RAW_ENABLE)
+void notify_usb_device_state_change_user(struct usb_device_state usb_device_state) {
+    hrm_qmk_usb_device_state_change(usb_device_state);
+}
+#endif
+
 #if (defined(HRM_STAGE1_RAW_HID) || defined(HRM_STAGE1_STATS_HID)) && defined(RAW_ENABLE)
 void raw_hid_receive(uint8_t *data, uint8_t length) {
 #ifdef SPLIT_KEYBOARD
@@ -696,7 +723,9 @@ void raw_hid_receive(uint8_t *data, uint8_t length) {
         return;
     }
 #endif
-    hrm_stage1_ensure_init(1u);
+    if (!hrm_stage1_ready) {
+        return;
+    }
 #ifdef HRM_STAGE1_RAW_HID
     hrm_stage1_handle_rx(&hrm_st, &hrm_ring, data, length, timer_read32());
 #elif defined(HRM_STAGE1_STATS_HID)
